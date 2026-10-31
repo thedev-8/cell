@@ -3,3 +3,6 @@
 .*-env-*/
 __pycache__/
 *.pyc
+# secrets: never save any .env variant (backups too); examples are fine
+.env*
+!.env.example
