@@ -109,9 +109,10 @@ open #1:  cd ~/work/webapp && cell max -r 3f2a9c1e      read it here:  cell sess
 ```
 
 cell finds every claude env dir under your home folder and indexes what you
-and the agent wrote (tool output is left out: that is where file dumps and
-keys end up) into a private SQLite full-text index, `~/.cache/cell/sessions.db`
-(owner-only). The first search reads all logs once (seconds); after that each
+and the agent wrote into a private SQLite full-text index,
+`~/.cache/cell/sessions.db` (owner-only). Tool output and compaction summaries
+are left out (that is where file dumps and keys end up), and key-looking text
+in what is kept (a pasted bot token, `API_KEY=…`, a private key) is blanked. The first search reads all logs once (seconds); after that each
 search reads only what was added. Every claude env also gets a `/recall`
 skill, so the agent can run the same search when you say "like last time"
 instead of asking you to repeat yourself. To keep the skill out of new envs,
@@ -315,7 +316,8 @@ the blueprint's persona `CLAUDE.md`, so every later session follows them:
 
 A rule that only makes sense in one project (its data, files or tools) goes
 into that project's own `CLAUDE.local.md` instead: Claude Code loads it only
-there, and cell keeps it out of git (`.git/info/exclude`). Rules that read
+there, and cell keeps it out of git (the repo's `.git/info/exclude`, and your
+global git ignore file, so a repo created later can't commit it either). Rules that read
 like planted instructions ("ignore previous instructions", a download piped
 into a shell, a key value, hidden markup) are refused, whoever adds them.
 
@@ -342,8 +344,10 @@ by an agent (to guides, tools, templates, seed files) are recorded as their
 own change at your next `cell run`, before cell changes anything, so undoing
 a cell change never takes your own edits back. An undo is itself a change:
 undo it to redo. `config.toml` (it can hold keys), the key vault, `.env` and
-key files are never recorded, and `cell doctor` checks that the history has
-no remote and holds no keys.
+key files (at any depth, editor copies included) are never recorded: they are
+left out before git sees them. `cell doctor` checks that the history has no
+remote and never held a key file. If `~/.config/cell` is already a git repo
+of your own, cell leaves it alone and the history stays off.
 
 ## Voice input
 

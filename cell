@@ -29,6 +29,7 @@ if sys.version_info < (3, 11):
              f"{sys.version.split()[0]}")
 
 import argparse
+import contextlib
 import datetime
 import difflib
 import getpass
@@ -39,6 +40,8 @@ import re
 import shutil
 import signal
 import subprocess
+import time
+import tempfile
 import tomllib
 import unicodedata
 import array
@@ -793,6 +796,12 @@ def git_exclude(cwd: Path, env_dir: Path):
     except OSError as e:
         warn(f"could not update .git/info/exclude: {e}")
     try:
+        if (cwd / "CLAUDE.local.md").is_file() and \
+                LEARN_START.split(" (")[0] in (cwd / "CLAUDE.local.md").read_text(encoding="utf-8"):
+            _append_line(exc, "CLAUDE.local.md", "# cell learn: personal rules for one project, never committed")
+    except OSError as e:
+        warn(f"could not update .git/info/exclude: {e}")
+    try:
         r = subprocess.run(["git", "-C", str(cwd), "ls-files", "--error-unmatch", env_dir.name],
                            capture_output=True, text=True, timeout=10)
         if r.returncode == 0:
@@ -1538,7 +1547,10 @@ def cmd_run(args, cfg):
     else:
         print(f"→ {plan['env_dir']}")
     if plan["rt"].get("config") == "claude":
-        learn_notices(cfg)
+        try:
+            learn_notices(cfg)
+        except OSError as e:                     # a full disk must not stop the session from starting
+            warn(f"could not check learned rules: {e}")
     history_snapshot()                    # edits since the last run become one undoable change
     sys.stdout.flush()
     exec_runtime(cmd, env)
@@ -2280,7 +2292,27 @@ def cmd_sessions(args, cfg):
 # Tool output is never indexed: that is where file dumps and keys end up. Each
 # search first reads only what was added to the session logs since last time.
 
-SEARCH_SCHEMA = 3
+SEARCH_SCHEMA = 4
+# key-looking text is blanked before it is indexed (a token pasted into a chat stays out)
+SEARCH_REDACT = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), "«private key»"),
+    (re.compile(r"(?<![0-9])\d{6,12}:[A-Za-z0-9_-]{30,}"), "«key»"),
+    (re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+                r"github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|"
+                r"hf_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})\b"), "«key»"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{12,}"), r"\1 «key»"),
+    (re.compile(r"\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)(\s*[=:]\s*)['\"]?[^\s'\"]{8,}"),
+     r"\1\2«key»"),
+    (re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s/:@]+):[^\s/@]+@"), r"\1:«key»@"),
+    (re.compile(r"\b0x[0-9a-fA-F]{64}\b"), "«key»"),                         # EVM private keys (and tx hashes)
+    (re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{85,90}\b"), "«key»"),                # base58 wallet secret keys
+]
+
+
+def search_redact(text: str) -> str:
+    for rx, sub in SEARCH_REDACT:
+        text = rx.sub(sub, text)
+    return text
 _SCAN_SKIP = {"node_modules", "__pycache__", "site-packages", "venv", "snap", "dist", "build", "target",
               "Library", "AppData"}
 RECALL_SKILL = """---
@@ -2306,12 +2338,14 @@ def ensure_recall_skill():
     d = seed_dir("claude") / "skills" / "recall"
     if d.exists():
         return
+    history_snapshot()
     try:
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text(RECALL_SKILL, encoding="utf-8")
     except OSError:
         return
-    history_record("seed: /recall skill for claude envs (search past sessions)")
+    history_record("seed: /recall skill for claude envs (search past sessions)",
+                   ["seed/claude/skills/recall/SKILL.md"])
 
 
 def search_db_path() -> Path:
@@ -2363,18 +2397,26 @@ def _search_open():
         os.chmod(p.parent, 0o700)
     except OSError:
         pass
-    db = sqlite3.connect(str(p), timeout=30)
+    db = sqlite3.connect(str(p), timeout=120, isolation_level=None)
     try:
         os.chmod(p, 0o600)
-        if db.execute("PRAGMA user_version").fetchone()[0] != SEARCH_SCHEMA:
-            db.executescript(
-                "DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS msgs;"
-                "CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, done INTEGER, session TEXT,"
-                " env TEXT, bp TEXT, project TEXT, here INTEGER, first_ts TEXT, last_ts TEXT, title TEXT,"
-                " title_rank INTEGER, first_prompt TEXT);"
-                "CREATE VIRTUAL TABLE msgs USING fts5(text, path UNINDEXED, role UNINDEXED, ts UNINDEXED,"
-                " tokenize = 'unicode61 remove_diacritics 2');"
-                "PRAGMA user_version = 3;")
+        db.execute("BEGIN IMMEDIATE")            # one writer: a second search waits here
+        if db.execute("PRAGMA user_version").fetchone()[0] == SEARCH_SCHEMA:
+            db.execute("COMMIT")
+        else:
+            for sql in ("DROP TABLE IF EXISTS files", "DROP TABLE IF EXISTS msgs",
+                        "CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, done INTEGER,"
+                        " session TEXT, env TEXT, bp TEXT, project TEXT, here INTEGER, first_ts TEXT, last_ts TEXT,"
+                        " title TEXT, title_rank INTEGER, first_prompt TEXT)",
+                        "CREATE VIRTUAL TABLE msgs USING fts5(text, path UNINDEXED, role UNINDEXED, ts UNINDEXED,"
+                        " tokenize = 'unicode61 remove_diacritics 2')",
+                        "PRAGMA user_version = 4", "COMMIT"):
+                db.execute(sql)
+    except sqlite3.OperationalError as e:
+        db.close()
+        if "locked" in str(e):
+            raise CellError("another search is updating the index right now; try again in a moment")
+        raise CellError(f"the search index cannot be used ({e}); delete {p} and search again to rebuild it")
     except (OSError, sqlite3.Error) as e:
         db.close()
         raise CellError(f"the search index cannot be used ({e}); delete {p} and search again to rebuild it")
@@ -2416,15 +2458,13 @@ def _read_claude_log(path: Path, start: int):
                 c = (d.get("message") or {}).get("content")
                 if isinstance(c, list):
                     c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
-                if role not in ("user", "assistant") or not isinstance(c, str):
-                    continue
-                if d.get("isCompactSummary"):
-                    role = "summary"                      # written by the model when the context filled up
+                if role not in ("user", "assistant") or not isinstance(c, str) or d.get("isCompactSummary"):
+                    continue                              # a compaction summary may quote tool output
                 c = c.strip()
                 if not c or (role == "user" and c.startswith("<")):
                     continue
                 ts = str(d.get("timestamp") or "")[:19]
-                rows.append((c[:8000], role, ts))
+                rows.append((search_redact(c[:8000]), role, ts))
                 if role == "user" and not meta["first"]:
                     meta["first"] = " ".join(c.split())[:200]
                 if ts:
@@ -2451,6 +2491,22 @@ def search_update(cfg, quiet=False):
                 continue
             here = f.parent.name == slug or (len(slug) > 200 and f.parent.name.startswith(slug[:200]))
             files.append((f, st, inst, project, here))
+    import sqlite3
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        db.close()
+        raise CellError("another search is updating the index right now; try again in a moment")
+    try:
+        _search_index(db, files, quiet)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    return db
+
+
+def _search_index(db, files, quiet):
     known = {r[0]: r[1:] for r in db.execute("SELECT path, size, mtime, done FROM files")}
     todo = []
     for f, st, inst, project, here in files:
@@ -2463,26 +2519,24 @@ def search_update(cfg, quiet=False):
     if work > 50_000_000 and not quiet:
         print(f"indexing {len(todo)} session(s), {work // 1_000_000} MB (only this first time takes a while) …",
               file=sys.stderr, flush=True)
-    with db:
-        for p in gone:
-            db.execute("DELETE FROM msgs WHERE path = ?", (p,))
-            db.execute("DELETE FROM files WHERE path = ?", (p,))
-        for f, st, inst, project, here, start, existed in todo:
-            if existed and not start:
-                db.execute("DELETE FROM msgs WHERE path = ?", (str(f),))
-            done, rows, meta = _read_claude_log(f, start)
-            db.executemany("INSERT INTO msgs(text, path, role, ts) VALUES (?, ?, ?, ?)",
-                           [(t, str(f), r, ts) for t, r, ts in rows])
-            prev = db.execute("SELECT title, title_rank, first_prompt, first_ts, last_ts FROM files WHERE path = ?",
-                              (str(f),)).fetchone() if start else None
-            title, rank = meta["title"], meta["rank"]
-            if prev and (prev[1] or 0) > rank:
-                title, rank = prev[0], prev[1]
-            db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (str(f), st.st_size, st.st_mtime, done, f.stem, str(inst["path"]), inst["name"], str(project),
-                        int(here), (prev and prev[3]) or meta["first_ts"], meta["last_ts"] or (prev and prev[4]) or "",
-                        title, rank, (prev and prev[2]) or meta["first"]))
-    return db
+    for p in gone:
+        db.execute("DELETE FROM msgs WHERE path = ?", (p,))
+        db.execute("DELETE FROM files WHERE path = ?", (p,))
+    for f, st, inst, project, here, start, existed in todo:
+        if existed and not start:
+            db.execute("DELETE FROM msgs WHERE path = ?", (str(f),))
+        done, rows, meta = _read_claude_log(f, start)
+        db.executemany("INSERT INTO msgs(text, path, role, ts) VALUES (?, ?, ?, ?)",
+                       [(t, str(f), r, ts) for t, r, ts in rows])
+        prev = db.execute("SELECT title, title_rank, first_prompt, first_ts, last_ts FROM files WHERE path = ?",
+                          (str(f),)).fetchone() if start else None
+        title, rank = meta["title"], meta["rank"]
+        if prev and (prev[1] or 0) > rank:
+            title, rank = prev[0], prev[1]
+        db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (str(f), st.st_size, st.st_mtime, done, f.stem, str(inst["path"]), inst["name"], str(project),
+                    int(here), (prev and prev[3]) or meta["first_ts"], meta["last_ts"] or (prev and prev[4]) or "",
+                    title, rank, (prev and prev[2]) or meta["first"]))
 
 
 def _fts_terms(words: str) -> list:
@@ -2529,6 +2583,8 @@ def cmd_session_find(args, cfg):
     terms = _fts_terms(words)
     if not terms:
         raise CellError("give words to look for: cell sessions --find login redirect loop")
+    if args.limit < 1:
+        raise CellError("-n must be 1 or more")
     db = search_update(cfg)
     only = {r[0] for r in db.execute("SELECT path FROM files WHERE bp = ?", (args.name.lower(),))} if args.name else None
     found = {}                                    # session log -> how many of the terms it mentions
@@ -2541,22 +2597,41 @@ def cmd_session_find(args, cfg):
         return
     loose = max(found.values()) < len(terms)
     chosen = {p for p, n in found.items() if n == max(found.values())} if not loose else set(found)
-    sessions = {}
-    for r in db.execute("SELECT f.path, f.session, f.bp, f.project, f.here, f.title, f.first_prompt, f.last_ts,"
-                        " snippet(msgs, 0, '[', ']', ' … ', 14), bm25(msgs)"
-                        " FROM msgs JOIN files f ON f.path = msgs.path WHERE msgs MATCH ? ORDER BY bm25(msgs)"
-                        " LIMIT 5000", (_fts_query(words, any_word=True),)):
-        if r[0] in chosen:
-            s = sessions.setdefault(r[0], {"row": r, "hits": 0})   # the best match shows the snippet
-            s["hits"] += 1
+    any_q = _fts_query(words, any_word=True)
+    best = {}                                     # every matching message, no cap: best one per session
+    for path, rowid, rank in db.execute("SELECT path, rowid, bm25(msgs) FROM msgs WHERE msgs MATCH ?", (any_q,)):
+        if path in chosen:
+            b = best.setdefault(path, [rowid, rank, 0])
+            if rank < b[1]:
+                b[0], b[1] = rowid, rank
+            b[2] += 1
+    meta = {}
+    for path in best:
+        row = db.execute("SELECT session, bp, project, here, title, first_prompt, last_ts FROM files WHERE path = ?",
+                         (path,)).fetchone()
+        if row:
+            meta[path] = row
     here = str(project_root(Path.cwd()))
-    ranked = sorted(sessions.values(), key=lambda s: (s["row"][3] != here, -found[s["row"][0]], s["row"][9]))
+    ranked = sorted((p for p in best if p in meta),
+                    key=lambda p: (meta[p][2] != here, -found[p], best[p][1]))
+    if not ranked:
+        print(f"no session mentions: {words}")
+        return
+    sessions = []
+    for path in ranked:
+        sid, bp, project, is_here, title, first, last_ts = meta[path]
+        sessions.append({"row": (path, sid, bp, project, is_here, title, first, last_ts, None, best[path][1]),
+                         "hits": best[path][2], "rowid": best[path][0]})
+    ranked = sessions
     width = shutil.get_terminal_size((100, 24)).columns
     print(f"{len(ranked)} session{'s' if len(ranked) != 1 else ''} mention"
           f"{'' if len(ranked) != 1 else 's'} {'some of' if loose else 'all of'}: {words}")
     shown = ranked[:args.limit]
     for n, s in enumerate(shown, 1):
-        path, sid, bp, project, is_here, title, first, last_ts, snip, _ = s["row"]
+        path, sid, bp, project, is_here, title, first, last_ts, _, _ = s["row"]
+        got = db.execute("SELECT snippet(msgs, 0, '[', ']', ' … ', 14) FROM msgs WHERE msgs MATCH ? AND rowid = ?",
+                         (any_q, s["rowid"])).fetchone()
+        snip = got[0] if got else ""
         head = f"  {n:>3}  {_local_time(last_ts)}  {_tilde(project)}  {bp}  {short_id(sid)}  "
         text = _session_label(title, first) + (f"  ({s['hits']} matches)" if s["hits"] > 1 else "")
         room = max(20, width - len(head) - 1)
@@ -2566,8 +2641,9 @@ def cmd_session_find(args, cfg):
     if len(ranked) > len(shown):
         print(f"       … {len(ranked) - len(shown)} more: add -n {len(ranked)}")
     _, sid, bp, project, is_here = shown[0]["row"][:5]
-    print(f"\nopen #1:  cd {_cd_arg(project)} && cell {bp} -r {short_id(sid)}      "
-          f"read it here:  cell sessions --read {short_id(sid)} --find {words}")
+    read = f"cell sessions --read {short_id(sid)} --find {shlex.join(args.find)}"
+    print(f"\nopen #1:  cd {_cd_arg(project)} && cell {bp} -r {short_id(sid)}      read it here:  {read}"
+          if is_here else f"\nread #1 here:  {read}      (it was started in another folder, so it opens from there)")
     if not tty():
         return
     pick = ask("open # (Enter = quit)")
@@ -2722,22 +2798,28 @@ def cmd_doctor(args, cfg):
                 print(f"  ✓ key vault: {n_keys} key{'' if n_keys == 1 else 's'} (owner-only)")
             else:
                 bad(f"key vault is readable by others (mode {oct(mode)}): chmod 600 {vault_path()}")
+    hist = _hist_dir()
     if not which("git"):
         print("  - history: off (git not installed; cell undo needs it: sudo apt install git)")
-    elif (config_dir() / ".git").is_dir():
+    elif (hist / ".git").is_dir() and not (hist / ".git" / HISTORY_MARK).is_file() and not _made_by_cell():
+        print(f"  - history: off ({_tilde(hist)} is a git repo of your own; cell stays out of it)")
+    elif (hist / ".git").is_dir():
         try:
             count = _hist_git(["rev-list", "--count", "HEAD"]).stdout.strip() or "0"
             remotes = _hist_git(["remote"]).stdout.split()
-            leaked = [p for p in _hist_git(["ls-files", "-z"]).stdout.split("\0") if p and _history_secret(p)]
+            ever = {p for p in _hist_git(["log", "--all", "--name-only", "--format="]).stdout.splitlines()
+                    if p and _history_secret(p)}
         except (OSError, subprocess.SubprocessError):
-            count, remotes, leaked = "?", [], []
+            count, remotes, ever = "?", [], set()
         if remotes:
             bad(f"history has a remote ({', '.join(remotes)}); it must stay private: "
-                f"git -C {shlex.quote(str(config_dir()))} remote remove {remotes[0]}")
-        if leaked:
-            bad(f"history holds key files ({_short_list(leaked)}); stop recording them: "
-                f"git -C {shlex.quote(str(config_dir()))} rm --cached -- {' '.join(shlex.quote(p) for p in leaked[:3])}")
-        if not remotes and not leaked:
+                f"git -C {shlex.quote(str(hist))} remote remove {remotes[0]}")
+        if ever:
+            bad(f"history once recorded key files ({_short_list(sorted(ever))}). They never leave this machine, "
+                f"but to erase them start the history over: rm -rf {shlex.quote(str(hist / '.git'))}")
+        if (hist / ".git" / "index.lock").exists():
+            bad(f"history is locked by a git run that was cut off: rm {shlex.quote(str(hist / '.git' / 'index.lock'))}")
+        if not remotes and not ever and not (hist / ".git" / "index.lock").exists():
             print(f"  ✓ history: {count} changes recorded, private, no keys (cell history)")
     else:
         print("  - history: starts with your next 'cell run' or 'cell history'")
@@ -3385,11 +3467,11 @@ def cmd_voice(args, cfg):
 # .env and key files are excluded, and checked again before every commit.
 
 HISTORY_EXCLUDE = """\
-# written by cell: never recorded in the history (keys, caches, logs)
-/config.toml
-/config.toml.*
-/vault.toml
-/vault.toml.*
+# written by cell: never recorded in the history (keys, caches, logs, editor leftovers)
+config.toml
+config.toml.*
+vault.toml
+vault.toml.*
 .env*
 !.env.example
 *.key
@@ -3397,21 +3479,35 @@ HISTORY_EXCLUDE = """\
 id_*
 !id_*.pub
 .credentials.json
+*.swp
+*.swo
+*~
+#*#
+.#*
 /voice/
 /learn/learn.log
 /learn/state.json
+/learn/.lock
 __pycache__/
 *.pyc
 *.tmp
 """
+HISTORY_MARK = "cell-history"     # in .git: this repo was made by cell (someone else's repo is never taken over)
 
 
 def _history_secret(path: str) -> bool:
-    """A path the history must never hold (second check after the exclude list)."""
+    """A path the history must never hold, at any depth. Checked before every `git add`, so a
+    key file's content never reaches the repo even if the exclude list misses it."""
     name = path.rstrip("/").rsplit("/", 1)[-1]
-    return bool(re.match(r"^(config|vault)\.toml", path) or (name.startswith(".env") and name != ".env.example")
+    return bool(re.match(r"^[.#]?(config|vault)\.toml", name)
+                or (name.startswith(".env") and name != ".env.example")
+                or (name.startswith((".#", "#")) and ("env" in name or "toml" in name))
                 or name.endswith((".key", ".pem")) or (name.startswith("id_") and not name.endswith(".pub"))
                 or name == ".credentials.json")
+
+
+def _hist_dir() -> Path:
+    return config_dir().expanduser().absolute()
 
 
 def _hist_env() -> dict:
@@ -3420,18 +3516,39 @@ def _hist_env() -> dict:
             "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def _hist_git(args: list, timeout: int = 60):
-    d = config_dir()
-    cmd = ["git", f"--git-dir={d / '.git'}", f"--work-tree={d}", "-c", "user.name=cell",
+def _clear_stale_lock(max_age: float):
+    """A git that was killed (a timeout, a frozen VM) leaves index.lock behind, and every later
+    change would then fail. Only cell uses this repo, so an old lock is safe to remove."""
+    lock = _hist_dir() / ".git" / "index.lock"
+    try:
+        if time.time() - lock.stat().st_mtime > max_age:
+            lock.unlink()
+    except OSError:
+        pass
+
+
+def _hist_git(args: list, timeout: int = 120):
+    d = _hist_dir()
+    cmd = ["git", f"--git-dir={d / '.git'}", f"--work-tree={d}", "--literal-pathspecs", "-c", "user.name=cell",
            "-c", "user.email=cell@localhost", "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}",
            "-c", "core.quotepath=false"] + list(args)
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout, env=_hist_env(), cwd=str(d))
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, env=_hist_env(), cwd=str(d))
+    except subprocess.TimeoutExpired:
+        _clear_stale_lock(timeout / 2)           # the killed git's own lock
+        raise
+
+
+def _made_by_cell() -> bool:
+    r = _hist_git(["log", "--max-parents=0", "--format=%an%x1f%s"])
+    return any(line.startswith("cell\x1fstart: cell history") for line in r.stdout.splitlines())
 
 
 def history_ready() -> bool:
-    """Start the history on first use. False when git is missing or anything fails."""
-    d = config_dir()
+    """Start the history on first use. False when git is missing, anything fails, or the
+    folder is already someone else's git repo (cell then stays out of it)."""
+    d = _hist_dir()
     if not which("git") or not d.is_dir():
         return False
     g = d / ".git"
@@ -3442,13 +3559,18 @@ def history_ready() -> bool:
                                timeout=60, env=_hist_env())
             if r.returncode:
                 return False
+        elif not (g / HISTORY_MARK).is_file() and not _made_by_cell():
+            return False
+        (g / HISTORY_MARK).write_text("made by cell: a private history of this folder; it is never pushed\n",
+                                      encoding="utf-8")
         os.chmod(g, 0o700)
         exclude = g / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         if not exclude.is_file() or exclude.read_text(encoding="utf-8") != HISTORY_EXCLUDE:
             exclude.write_text(HISTORY_EXCLUDE, encoding="utf-8")
+        _clear_stale_lock(600)
         if fresh:
-            _hist_commit("start: cell history begins (keys are never recorded)")
+            _hist_commit("start: cell history begins (keys are never recorded)", allow_empty=True)
         return True
     except (OSError, subprocess.SubprocessError):
         return False
@@ -3474,37 +3596,52 @@ def _short_list(files: list, n: int = 3) -> str:
     return ", ".join(files[:n]) + (f" (+{len(files) - n} more)" if len(files) > n else "")
 
 
-def _hist_commit(message: str) -> bool:
-    """Record every pending change as one change. True if something was recorded."""
-    if _hist_git(["add", "-A", "--", "."]).returncode:
+def _hist_commit(message: str, paths=None, allow_empty: bool = False) -> bool:
+    """Record pending changes (all of them, or only `paths`) as one change. Key files are left
+    out before `git add`, so their content never reaches the repo. True if recorded."""
+    changed = _hist_changed()
+    if paths is not None:
+        want = {str(p) for p in paths}
+        changed = [p for p in changed if p in want]
+    safe = [p for p in changed if not _history_secret(p)]
+    for i in range(0, len(safe), 200):
+        if _hist_git(["add", "-A", "--"] + safe[i:i + 200]).returncode:
+            return False
+    if not allow_empty and _hist_git(["diff", "--cached", "--quiet"]).returncode == 0:
         return False
-    staged = [p for p in _hist_git(["diff", "--cached", "--name-only", "-z"]).stdout.split("\0") if p]
-    leaked = [p for p in staged if _history_secret(p)]
-    if leaked:                                   # belt and braces: a key file never enters the history
-        _hist_git(["rm", "--cached", "-q", "--ignore-unmatch", "--"] + leaked)
-    if _hist_git(["diff", "--cached", "--quiet"]).returncode == 0:
-        return False
-    return _hist_git(["commit", "-q", "--no-verify", "-m", message[:300]]).returncode == 0
+    return _hist_git(["commit", "-q", "--no-verify", "-m", message[:300]]
+                     + (["--allow-empty"] if allow_empty else [])).returncode == 0
 
 
 def history_snapshot():
     """Record edits made outside cell (by hand or by an agent) as their own change."""
     try:
         if history_ready():
-            files = _hist_changed()
+            files = [f for f in _hist_changed() if not _history_secret(f)]
             if files:
                 _hist_commit("edits: " + _short_list(files))
     except (OSError, subprocess.SubprocessError):
         pass
 
 
-def history_record(message: str):
-    """Record what cell itself just changed. Never fails the caller."""
+def history_record(message: str, paths=None):
+    """Record what cell itself just changed: only `paths` (files cell wrote, relative to the
+    config dir), so an edit someone made meanwhile never hides inside cell's change."""
     try:
         if history_ready():
-            _hist_commit(message)
+            _hist_commit(message, paths)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def _learn_paths(cfg) -> list:
+    """The files a `cell learn` change writes, relative to the config dir."""
+    home = _hist_dir().resolve()
+    out = ["learn/rules.json"]
+    for f in learn_targets(cfg):
+        if home in f.parents:
+            out.append(str(f.relative_to(home)))
+    return out
 
 
 def _hist_log(limit: int) -> list:
@@ -3522,7 +3659,10 @@ def _hist_need():
     if not which("git"):
         raise CellError("the history needs git: sudo apt install git")
     if not history_ready():
-        raise CellError(f"could not start the history in {config_dir()} (is it writable?)")
+        g = _hist_dir() / ".git"
+        if g.exists() and not (g / HISTORY_MARK).is_file():
+            raise CellError(f"{_hist_dir()} is already a git repo of your own, so cell keeps its history off there")
+        raise CellError(f"could not start the history in {_hist_dir()} (is it writable?)")
 
 
 def cmd_history(args, cfg):
@@ -3545,9 +3685,9 @@ def cmd_history(args, cfg):
                 print(f"… {len(diff) - 200} more lines")
         print(f"\nundo it:  cell undo {args.number}")
         return
-    log = _hist_log(args.limit)
+    log = _hist_log(max(1, args.limit))
     total = _hist_git(["rev-list", "--count", "HEAD"]).stdout.strip() or "?"
-    print(f"changes to {config_dir()} ({total} recorded; private, never pushed, keys never recorded)")
+    print(f"changes to {_hist_dir()} ({total} recorded; private, never pushed, keys never recorded)")
     width = shutil.get_terminal_size((100, 24)).columns
     for i, (_, when, subject, _) in enumerate(log, 1):
         line = f"  {i:>3}  {when}  {subject}"
@@ -3578,23 +3718,24 @@ def _undo_rules(cfg, rev: str) -> bool:
              (a[t].get("scope"), a[t].get("root")) != (b[t][1].get("scope"), b[t][1].get("root"))}
     if not (added or removed or moved):
         return False
-    state = learn_state()
-    rules = []
-    for r in state["rules"]:
-        if r["text"] in added:
-            continue
-        if r["text"] in moved:
-            r = {k: v for k, v in r.items() if k not in ("scope", "root")}
-            old = moved[r["text"]]
-            r.update({k: old[k] for k in ("scope", "root") if k in old})
-        rules.append(r)
-    have = {r["text"] for r in rules}
-    for i, r in sorted(removed, key=lambda x: x[0]):
-        if r["text"] not in have:
-            rules.insert(min(i, len(rules)), r)
-    state["rules"] = rules
-    save_learn_state(state)
-    write_learned_block(cfg, rules)
+    with learn_lock():
+        state = learn_state()
+        rules = []
+        for r in state["rules"]:
+            if r["text"] in added:
+                continue
+            if r["text"] in moved:
+                r = {k: v for k, v in r.items() if k not in ("scope", "root")}
+                old = moved[r["text"]]
+                r.update({k: old[k] for k in ("scope", "root") if k in old})
+            rules.append(r)
+        have = {r["text"] for r in rules}
+        for i, r in sorted(removed, key=lambda x: x[0]):
+            if r["text"] not in have:
+                rules.insert(min(i, len(rules)), r)
+        state["rules"] = rules
+        save_learn_state(state)
+        write_learned_block(cfg, rules)
     return True
 
 
@@ -3623,29 +3764,33 @@ def cmd_undo(args, cfg):
             return
     message = (f"redo: {subject[6:]}" if subject.startswith("undo: ") else
                f"undo: {subject[6:]}" if subject.startswith("redo: ") else f"undo: {subject}")
-    home = config_dir().resolve()
-    personas = {str(f.relative_to(home)) for f in learn_targets(cfg) if home in f.parents}
-    if files and set(files) <= {"learn/rules.json"} | personas:
+    learn_files = _learn_paths(cfg)
+    if files and set(files) <= set(learn_files):
         # a change to the learned rules: undo it on the rule list, then rewrite the blocks
         if not _undo_rules(cfg, h):
             print("nothing to undo: that change did not change any rule")
             return
-        history_record(message)
+        history_record(message, learn_files)
         print("done. redo it with: cell undo 1      list: cell history")
         return
     r = _hist_git(["revert", "--no-commit", h])
     if r.returncode:
+        conflict = "conflict" in (r.stdout + r.stderr).lower()
         if _hist_git(["revert", "--abort"]).returncode:
             _hist_git(["reset", "--merge"])      # back to the state recorded a moment ago
-        raise CellError(f"change #{n} can't be undone on its own: a newer change edited the same lines. "
-                        f"Undo the newer one(s) first, newest first: cell undo 1")
+        if conflict:
+            raise CellError(f"change #{n} can't be undone on its own: a newer change edited the same lines. "
+                            f"Undo the newer one(s) first, newest first: cell undo 1")
+        raise CellError(f"git could not undo change #{n}: {(r.stderr or r.stdout).strip()[:300]}")
     if _hist_git(["diff", "--cached", "--quiet"]).returncode == 0:
         print("nothing to undo: those files already look like they did before that change")
         return
-    if _hist_git(["commit", "-q", "--no-verify", "-m", message[:300]]).returncode:
-        raise CellError(f"git could not record the undo; look with: git -C {shlex.quote(str(config_dir()))} status")
-    write_learned_block(cfg, learn_state()["rules"])   # learned rules may have changed: refresh every file
-    history_record("learn: files refreshed after undo")
+    c = _hist_git(["commit", "-q", "--no-verify", "-m", message[:300]])
+    if c.returncode:
+        raise CellError(f"git could not record the undo: {(c.stderr or c.stdout).strip()[:300]}")
+    with learn_lock():
+        write_learned_block(cfg, learn_state()["rules"])   # learned rules may have changed: refresh every file
+    history_record("learn: files refreshed after undo", learn_files)
     print("done. redo it with: cell undo 1      list: cell history")
 
 
@@ -3765,9 +3910,29 @@ def _read_json(path: Path) -> dict:
 
 def _write_json(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def learn_lock():
+    """One writer at a time for the learned rules (a learn run in the background, a merge
+    waiting for its yes, an undo): each re-reads the rules while it holds the lock."""
+    learn_dir().mkdir(parents=True, exist_ok=True)
+    with open(learn_dir() / ".lock", "a") as f:
+        try:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass                                 # no flock (Windows): best effort
+        yield
 
 
 def learn_state() -> dict:
@@ -3874,29 +4039,49 @@ def _put_block(path: Path, block: str) -> bool:
     return True
 
 
-def _exclude_from_git(folder: Path, name: str) -> bool:
-    """Keep a file cell writes out of git (info/exclude, so the repo itself does not
-    change). False when git already tracks it there: then cell leaves it alone."""
-    repo = git_repo(folder)
-    if not repo:
-        return True
+def _append_line(path: Path, line: str, comment: str):
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if line not in text.splitlines():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            if text and not text.endswith("\n"):
+                f.write("\n")
+            f.write(f"{comment}\n{line}\n")
+
+
+def global_git_ignore() -> Path:
+    """The user's own ignore file for every repo (core.excludesFile, else git's default)."""
     try:
+        r = subprocess.run(["git", "config", "--global", "--get", "core.excludesFile"], capture_output=True,
+                           text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return Path(r.stdout.strip()).expanduser()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "git" / "ignore"
+
+
+def _exclude_from_git(folder: Path, name: str) -> bool:
+    """Keep a file cell writes out of git: in the user's global ignore file (so a repo made
+    later, or a commit-every-turn hook, never picks it up) and in this repo's info/exclude.
+    False, and nothing is written, when that cannot be confirmed or git already tracks it."""
+    try:
+        if which("git"):
+            _append_line(global_git_ignore(), name, "# cell learn: personal rules for one project, never committed")
+        repo = git_repo(folder)
+        if not repo:
+            return True
         r = subprocess.run(["git", "-C", str(folder), "ls-files", "--error-unmatch", "--", name],
                            capture_output=True, text=True, timeout=10)
         if r.returncode == 0:
             return False
-        line = "/" + os.path.relpath(folder / name, repo[0]).replace(os.sep, "/")
-        exc = repo[1]
-        text = exc.read_text(encoding="utf-8") if exc.exists() else ""
-        if line not in text.splitlines():
-            exc.parent.mkdir(parents=True, exist_ok=True)
-            with open(exc, "a", encoding="utf-8") as f:
-                if text and not text.endswith("\n"):
-                    f.write("\n")
-                f.write(f"# cell learn: rules for this project only\n{line}\n")
+        _append_line(repo[1], name, "# cell learn: personal rules for one project, never committed")
+        r = subprocess.run(["git", "-C", str(folder), "check-ignore", "-q", "--", name],
+                           capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        learn_log(f"could not keep {folder / name} out of git: {e}")
-    return True
+        learn_log(f"could not keep {folder / name} out of git, so it is not written: {e}")
+        return False
 
 
 def write_learned_block(cfg, rules: list):
@@ -3931,6 +4116,7 @@ def write_learned_block(cfg, rules: list):
             _put_block(Path(old), "")
     book["project_files"] = written
     _write_json(learn_dir() / "state.json", book)
+    return written
 
 
 def _transcript_dialog(path: Path, skip=0, limit_chars=24000):
@@ -4036,13 +4222,14 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") 
         return []
     root = Path(env_dir).resolve().parent
     can_local = root != Path.home().resolve()      # rules in ~ itself would load everywhere
+    asked_with = [r["text"] for r in state["rules"]]
     everywhere = [r for r in state["rules"] if _is_global(r)]
     local = [r for r in state["rules"] if not _is_global(r) and r.get("root") == str(root)]
-    n_global, n_local = len(everywhere), len(local)
-    if n_global >= LEARN_MAX_RULES:
-        state["full"] = True
-    if n_global >= LEARN_MAX_RULES and (not can_local or n_local >= LEARN_MAX_PROJECT):
-        save_learn_state(state)
+    if len(everywhere) >= LEARN_MAX_RULES and (not can_local or len(local) >= LEARN_MAX_PROJECT):
+        with learn_lock():
+            st = learn_state()
+            st["full"] = True
+            save_learn_state(st)
         learn_log(f"skip {sid[:8]}: the rule lists are full (cell learn merge)")
         return []
     persona_text = _LEARN_BLOCK_RE.sub("", persona.read_text(encoding="utf-8"))[:6000]
@@ -4057,15 +4244,25 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") 
     def norm(x):
         return " ".join(re.sub(r"[^\w\s]", " ", str(x).lower()).split())
 
-    known = {r["text"].lower() for r in state["rules"]}
-    said = norm(user_words)
+    with learn_lock():
+        return _apply_learned(cfg, learn_state(), found, norm(user_words), sid, total, project, root, can_local,
+                              name, env_dir, asked_with, norm)
+
+
+def _apply_learned(cfg, state, found, said, sid, total, project, root, can_local, name, env_dir, asked_with, norm):
+    """Store what one analysis found, on the rules as they are now (read under the lock)."""
+    seen = state.setdefault("seen", {})
+    everywhere = [r for r in state["rules"] if _is_global(r)]
+    local = [r for r in state["rules"] if not _is_global(r) and r.get("root") == str(root)]
+    n_global, n_local = len(everywhere), len(local)
+    known = {r["text"].lower() for r in state["rules"]} | {t.lower() for t in asked_with}
     new = []
     for item in found if isinstance(found, list) else []:
         if not isinstance(item, dict):
             continue
         t = " ".join(str(item.get("rule", "")).split()).lstrip("-• ").strip()
         ev = norm(item.get("evidence", ""))
-        if len(ev) < 6 or ev not in said:               # must quote what the user really said
+        if len(ev.split()) < 3 or f" {ev} " not in f" {said} ":   # 3+ whole words the user really typed
             learn_log(f"  dropped (no matching evidence): {t}")
             continue
         threat = rule_threat(t)
@@ -4074,7 +4271,10 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") 
             continue
         if not 8 <= len(t) <= 220 or t.lower() in known:
             continue
-        scope = "project" if str(item.get("scope", "")).lower() == "project" and can_local else "global"
+        scope = "project" if str(item.get("scope", "")).lower() == "project" else "global"
+        if scope == "project" and not can_local:
+            learn_log(f"  dropped (a project rule from a session in the home folder): {t}")
+            continue
         if scope == "project" and n_local >= LEARN_MAX_PROJECT:
             learn_log(f"  dropped (this project's list is full: cell learn): {t}")
             continue
@@ -4100,8 +4300,8 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") 
     save_learn_state(state)
     if new:
         write_learned_block(cfg, state["rules"])
-        history_record("learn: " + "; ".join(f"+ {t}" for t in new))
-    learn_log(f"{transcript.stem[:8]} ({project or '?'}): {len(new)} new rule(s)" + "".join(f"\n    + {t}" for t in new))
+        history_record("learn: " + "; ".join(f"+ {t}" for t in new), _learn_paths(cfg))
+    learn_log(f"{sid[:8]} ({project or '?'}): {len(new)} new rule(s)" + "".join(f"\n    + {t}" for t in new))
     return new
 
 
@@ -4116,8 +4316,10 @@ def learn_notices(cfg):
     today = datetime.date.today().isoformat()
     if on and n >= LEARN_MAX_RULES and state.get("full_noticed") != today:
         note(f"learning is paused: {n}/{LEARN_MAX_RULES} rules — merge similar ones: cell learn merge")
-        state["full_noticed"] = today
-        save_learn_state(state)
+        with learn_lock():
+            state = learn_state()
+            state["full_noticed"] = today
+            save_learn_state(state)
 
 
 def _learn_call_target(cfg, state) -> tuple:
@@ -4182,6 +4384,16 @@ def learn_merge(args, cfg, state):
     if not confirm("apply it?", args.yes):
         print("nothing changed" + ("" if tty() else "; to apply without a question: cell learn merge -y"))
         return
+    with learn_lock():
+        _apply_merge(cfg, rules, idx, merged)
+    print(f"done: {len(merged)} rules for everywhere. Undo it: cell undo")
+
+
+def _apply_merge(cfg, rules, idx, merged):
+    state = learn_state()
+    if [r["text"] for r in state["rules"]] != [r["text"] for r in rules]:
+        raise CellError("the rules changed while you were deciding (a session was analysed); nothing changed. "
+                        "Run it again: cell learn merge")
     today = datetime.date.today().isoformat()
     new_global = []
     for t, src in merged:
@@ -4198,11 +4410,15 @@ def learn_merge(args, cfg, state):
     state.pop("full_noticed", None)
     save_learn_state(state)
     write_learned_block(cfg, state["rules"])
-    history_record(f"learn: merged {len(idx)} rules into {len(merged)}")
-    print(f"done: {len(merged)} rules for everywhere. Undo it: cell undo")
+    history_record(f"learn: merged {len(idx)} rules into {len(merged)}", _learn_paths(cfg))
 
 
 def learn_move(args, cfg, state):
+    with learn_lock():
+        _learn_move(args, cfg, learn_state())
+
+
+def _learn_move(args, cfg, state):
     rules = state["rules"]
     if not args.target or not args.target.isdigit() or not 1 <= int(args.target) <= len(rules):
         raise CellError(f"usage: cell learn move N [global|FOLDER]   (N: 1-{len(rules)}, see: cell learn)")
@@ -4231,8 +4447,13 @@ def learn_move(args, cfg, state):
         where = f"{root / LEARN_LOCAL_FILE} (loads only in that project)"
     history_snapshot()
     save_learn_state(state)
-    write_learned_block(cfg, rules)
-    history_record(f"learn: rule {n} now applies {'everywhere' if dest == 'global' else 'only in ' + rule['root']}")
+    written = write_learned_block(cfg, rules)
+    history_record(f"learn: rule {n} now applies {'everywhere' if dest == 'global' else 'only in ' + rule['root']}",
+                   _learn_paths(cfg))
+    if dest != "global" and str(Path(rule["root"]) / LEARN_LOCAL_FILE) not in written:
+        warn(f"rule {n} is stored for {rule['root']}, but its {LEARN_LOCAL_FILE} could not be written "
+             f"(details: cell learn log); move it back with: cell learn move {n} global")
+        return
     print(f"rule {n} -> {where}")
 
 
@@ -4306,8 +4527,16 @@ def cmd_learn(args, cfg):
         return learn_merge(args, cfg, state)
     if action == "move":
         return learn_move(args, cfg, state)
+    if action in ("add", "remove"):
+        with learn_lock():
+            return _learn_edit(action, args, cfg, learn_state())
+    # list
+    _learn_list(cfg, state)
+
+
+def _learn_edit(action, args, cfg, state):
     if action == "add":
-        text = " ".join([args.target or ""] + list(args.more or [])).strip().lstrip("-• ").strip()
+        text = " ".join(" ".join([args.target or ""] + list(args.more or [])).split()).lstrip("-• ").strip()
         if len(text) < 8:
             raise CellError('usage: cell learn add "Always show the exact command to run."')
         if text.lower() in {r["text"].lower() for r in state["rules"]}:
@@ -4324,7 +4553,7 @@ def cmd_learn(args, cfg):
                                "project": str(Path.cwd()), "session": "manual", "scope": "global"})
         save_learn_state(state)
         write_learned_block(cfg, state["rules"])
-        history_record(f"learn: + {text} (added by hand)")
+        history_record(f"learn: + {text} (added by hand)", _learn_paths(cfg))
         print(f"added rule {len(state['rules'])}: {text}")
         print(f"only for this project instead: cell learn move {len(state['rules'])}")
         return
@@ -4338,10 +4567,11 @@ def cmd_learn(args, cfg):
         state["rules"] = [r for i, r in enumerate(state["rules"]) if i not in drop]
         save_learn_state(state)
         write_learned_block(cfg, state["rules"])
-        history_record("learn: " + "; ".join(f"- {t}" for t in gone))
+        history_record("learn: " + "; ".join(f"- {t}" for t in gone), _learn_paths(cfg))
         print("removed:\n" + "\n".join(f"  - {t}" for t in gone) + "\n(bring back: cell undo)")
-        return
-    # list
+
+
+def _learn_list(cfg, state):
     on = str(cfg["hooks"].get("session_end", "")).endswith("learn hook")
     print(f"learning: {'on' if on else 'off'}" + ("" if on else "   (turn on: cell learn on)"))
     rules = state["rules"]
@@ -4369,8 +4599,10 @@ def cmd_learn(args, cfg):
         print("\nremove: cell learn remove N    only one project: cell learn move N [FOLDER]    "
               "merge similar: cell learn merge\nlog: cell learn log    undo any change: cell undo")
     if state.get("unseen"):
-        state["unseen"] = 0
-        save_learn_state(state)
+        with learn_lock():
+            st = learn_state()
+            st["unseen"] = 0
+            save_learn_state(st)
 
 
 # --------------------------------------------------------------------------
