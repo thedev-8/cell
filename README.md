@@ -22,6 +22,8 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 | Voice input | — | `cell voice`: speak prompts, transcribe voice notes, local Whisper or any speech API |
 | Migrate from helo | — | `cell import` reads your helo config and `.helo.toml` instances |
 | Your projects' API keys | — | `cell vault`: every key stored once as `provider/api`; `use` writes a project's `.env` and git-ignores it |
+| Find an old conversation | — | `cell sessions --find WORDS`: full-text search over every project's sessions; a `/recall` skill lets the agent look things up itself |
+| Undo a change to your setup | — | `cell history` / `cell undo`: learned rules and edits to guides, tools and seed files are recorded privately; keys never are |
 
 ## Install
 
@@ -90,6 +92,30 @@ Claude Code's generated title (kimi: its session title), then the last prompt.
 In a terminal, type a number and that session opens in the right runtime
 with the right env dir. A short id works everywhere `-r` does, and
 `cell run -r ID` without a name finds the blueprint that owns the session.
+
+### Find an old conversation
+
+```bash
+cell sessions --find login redirect loop       # every project; sessions holding all the words first
+cell sessions max --find '"exact phrase"'      # one blueprint, a phrase
+cell sessions --read 3f2a9c1e --find redirect  # that session's conversation, around the matches
+```
+
+```
+2 sessions mention all of: login redirect loop
+    1  2026-10-27 03:44  ~/work/webapp  max  3f2a9c1e  Fix login redirect loop  (4 matches)
+         … the [redirect] goes back to /[login] because the cookie …
+open #1:  cd ~/work/webapp && cell max -r 3f2a9c1e      read it here:  cell sessions --read 3f2a9c1e …
+```
+
+cell finds every claude env dir under your home folder and indexes what you
+and the agent wrote (tool output is left out: that is where file dumps and
+keys end up) into a private SQLite full-text index, `~/.cache/cell/sessions.db`
+(owner-only). The first search reads all logs once (seconds); after that each
+search reads only what was added. Every claude env also gets a `/recall`
+skill, so the agent can run the same search when you say "like last time"
+instead of asking you to repeat yourself. To keep the skill out of new envs,
+delete `~/.config/cell/seed/claude/skills/recall/SKILL.md` (keep the empty folder).
 
 ## Any LLM subscription
 
@@ -161,8 +187,12 @@ cell hooks [list|set|remove|import]
 cell templates [list|show]           personas: coding, assistant, devops + ~/.config/cell/templates/*.md
 cell voice [setup|listen|transcribe FILE…]   speak prompts, transcribe voice notes (local or API)
 cell sessions [n] [--all] [-n N]     sessions in this folder with titles; type a number to open
+cell sessions [n] --find WORDS       search what was said in the sessions of every project
+cell sessions --read ID [--find W]   print one session's conversation (only around the matches)
 cell plugins [add|remove NAME…]     Claude Code plugins every claude env installs on its next run
-cell learn [on|off|now|add RULE|remove N|log]  self-improving instructions from your corrections
+cell learn [on|off|now|add RULE|remove N|move N [global|DIR]|merge|log]  self-improving instructions
+cell history [N]                     every change to ~/.config/cell; N shows one in full
+cell undo [N] [-y]                   take back change N (default: the newest); redo = undo the undo
 cell vault [add|use|copy|show|remove|import]   every API key you use, in one owner-only file
 cell clean [n] [-y] [--global RUNTIME]
 cell import [dir] [--config helo.toml] [--recursive] [--force] [--dry-run]
@@ -260,6 +290,8 @@ cell learn on        # turn it on (needs a claude blueprint with a persona file)
 cell learn           # rules learned so far, each with the words of yours that prompted it
 cell learn remove 2  # drop one
 cell learn add "Never push without asking."   # add your own
+cell learn move 7    # rule 7 only matters in this project: keep it here, not everywhere
+cell learn merge     # list full? merge rules that overlap (shows the proposal, asks first)
 cell learn now       # analyse the latest session in this folder right away
 cell learn log       # what happened after each session
 cell learn off
@@ -281,9 +313,37 @@ the blueprint's persona `CLAUDE.md`, so every later session follows them:
 <!-- cell:learned:end -->
 ```
 
+A rule that only makes sense in one project (its data, files or tools) goes
+into that project's own `CLAUDE.local.md` instead: Claude Code loads it only
+there, and cell keeps it out of git (`.git/info/exclude`). Rules that read
+like planted instructions ("ignore previous instructions", a download piped
+into a shell, a key value, hidden markup) are refused, whoever adds them.
+
 Sessions with fewer than three prompts are skipped, a session is analysed
-only once (a resumed one only for its new prompts), and the list stops at
-25 rules. Each analysis is one short `sonnet` call on that env's login.
+only once (a resumed one only for its new prompts), and the list for
+everywhere holds 25 rules (15 per project). When it is full, `cell run`
+says so once a day and `cell learn merge` proposes a shorter list that keeps
+every instruction; nothing changes until you say yes. Each analysis is one
+short `sonnet` call on that env's login, with the env's own login rules
+(an ambient `ANTHROPIC_API_KEY` is removed for a subscription login).
+
+## History and undo
+
+```bash
+cell history         # every recorded change to ~/.config/cell, newest first
+cell history 3       # change 3 in full: files and lines
+cell undo            # take back the newest change (asks first; -y skips the question)
+cell undo 3          # take back change 3
+```
+
+`~/.config/cell` is a private git repo that is never pushed anywhere. Every
+`cell learn` change is recorded with what changed, and edits made by hand or
+by an agent (to guides, tools, templates, seed files) are recorded as their
+own change at your next `cell run`, before cell changes anything, so undoing
+a cell change never takes your own edits back. An undo is itself a change:
+undo it to redo. `config.toml` (it can hold keys), the key vault, `.env` and
+key files are never recorded, and `cell doctor` checks that the history has
+no remote and holds no keys.
 
 ## Voice input
 
@@ -378,6 +438,12 @@ helo's `api_key = "max"` becomes `auth = "login"` — whether it sits in the
 blueprint or once per provider under helo's `[keys]`. A login-capable provider
 (anthropic, kimi) with no key anywhere is imported as login too. Existing env dirs are
 reused as they are; cell only touches the keys it manages.
+
+## Tests
+
+```bash
+python3 -I -m unittest discover -s tests -v   # offline, in a temporary fake home
+```
 
 ## License
 
