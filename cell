@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 
 class CellError(Exception):
@@ -3546,7 +3546,7 @@ You have a pointer and a keyboard on the user's desktop. Work in a loop: **look,
 
 1. `cell arm look` saves a screenshot and prints its path. Read that file with your image reader.
 2. Act. Every X Y is a pixel position **in the last screenshot you took**. The arm converts it to the real screen; never scale numbers yourself.
-   - `cell arm click --text "Allow" -w chrome` clicks a button, link or label by the words on it. Prefer this to guessing X Y: it cannot miss by a few pixels. It searches the named window (no `-w`: the active window; `--screen`: all of them). Several places with the same words: it lists them, pick one with `--nth N`. If it cannot read the words (icons, fancy fonts), fall back to X Y.
+   - `cell arm click --text "Allow" -w chrome` clicks a button, link or label by the words on it. Prefer this to guessing X Y: it cannot miss by a few pixels. Always name the window with `-w` (without it the active window is read, which is usually your own terminal and is refused; `--screen` reads every window, slowly). It clicks by itself only when one label says exactly those words. Otherwise it lists the places with what each one says: read the list, then repeat with `--nth N`. If it cannot read the words (icons, fancy fonts), fall back to X Y.
    - `cell arm click X Y` (also `--right`, `--double`, `--hold ctrl`), `cell arm move X Y`, `cell arm drag X1 Y1 X2 Y2`
    - `cell arm scroll down 5 --at X Y` (up, down, left, right)
    - `cell arm type "text" --window chrome` (`--enter` presses Enter after it, `--paste` is faster for long text)
@@ -3555,7 +3555,7 @@ You have a pointer and a keyboard on the user's desktop. Work in a loop: **look,
 
 Windows and apps:
 - `cell arm windows` lists the open windows. `cell arm focus NAME` brings one to the front (NAME = part of its title or app name).
-- Add `-w NAME` to click, move, drag and scroll: the window comes to the front first, and the arm refuses if that spot shows a different window (a popup covered it).
+- Add `-w NAME` to click, move, drag and scroll: the window comes to the front first, and the arm refuses if that spot shows something else (another app's window or notification on top of it, or the desktop).
 - `cell arm open chrome`, `cell arm open https://example.com`, `cell arm open FILE`, `cell arm open "App Name"`: focuses the app when it is already open, starts it otherwise.
 - `cell arm wait --still -w NAME` (until that window stops changing: page loaded), `cell arm wait --window NAME` (until it shows up), `cell arm wait --gone NAME`, `cell arm wait 2` (seconds).
 
@@ -3898,6 +3898,15 @@ class ArmX:
         class XEvent(ct.Union):
             _fields_ = [("client", XClientMessage), ("pad", lg * 24)]
 
+        class XWindowAttributes(ct.Structure):
+            _fields_ = [("x", i), ("y", i), ("width", i), ("height", i), ("border_width", i), ("depth", i),
+                        ("visual", vp), ("root", ul), ("c_class", i), ("bit_gravity", i), ("win_gravity", i),
+                        ("backing_store", i), ("backing_planes", ul), ("backing_pixel", ul), ("save_under", i),
+                        ("colormap", ul), ("map_installed", i), ("map_state", i), ("all_event_masks", lg),
+                        ("your_event_mask", lg), ("do_not_propagate_mask", lg), ("override_redirect", i), ("screen", vp)]
+
+        self.XWindowAttributes = XWindowAttributes
+
         self.XEvent = XEvent
         on_error_type = ct.CFUNCTYPE(i, vp, P(XErrorEvent))
         for lib, table in ((X, {
@@ -3914,6 +3923,8 @@ class ArmX:
                 "XDisplayKeycodes": (i, [vp, P(i), P(i)]), "XGetKeyboardMapping": (P(ul), [vp, ct.c_ubyte, i, P(i)]),
                 "XChangeKeyboardMapping": (i, [vp, i, i, P(ul), i]), "XkbKeycodeToKeysym": (ul, [vp, ui, i, i]),
                 "XkbGetState": (i, [vp, ui, vp]), "XRaiseWindow": (i, [vp, ul]),
+                "XQueryTree": (i, [vp, ul, P(ul), P(ul), P(P(ul)), P(ui)]),
+                "XGetWindowAttributes": (i, [vp, ul, P(XWindowAttributes)]),
                 "XSetInputFocus": (i, [vp, ul, i, ul])}),
                 (T, {
                 "XTestQueryExtension": (i, [vp, P(i), P(i), P(i), P(i)]),
@@ -4026,13 +4037,47 @@ class ArmX:
         wid = self.active_id()
         return self.window(wid) if wid else None
 
+    def _tree(self, wid: int) -> tuple:
+        """(parent, children bottom to top) of a window."""
+        ct = self.ct
+        root, parent, kids, n = ct.c_ulong(), ct.c_ulong(), ct.POINTER(ct.c_ulong)(), ct.c_uint()
+        if not self.X.XQueryTree(self.dpy, wid, ct.byref(root), ct.byref(parent), ct.byref(kids), ct.byref(n)):
+            return 0, []
+        children = [kids[k] for k in range(n.value)]
+        if kids:
+            self.X.XFree(ct.cast(kids, ct.c_void_p))
+        return parent.value, children
+
     def under(self, x: int, y: int):
-        """The topmost window that shows at a screen position (panels count), or None for the bare desktop."""
-        current = (self._numbers(self.root, "_NET_CURRENT_DESKTOP") or [0])[0]
+        """What shows at a screen position: the topmost window there, or None for the bare desktop.
+        It asks the X server for the true stacking order, so it also sees what a window list
+        leaves out: menus, drop-downs and notification bubbles (kind "popup")."""
+        frames = {}                               # window-manager frame (a child of the root) -> the window inside
         for w in self.windows(everything=True):
-            if (w["kind"] != "desktop" and not w["minimized"] and w["desktop"] in (current, 0xFFFFFFFF)
-                    and w["x"] <= x < w["x"] + w["w"] and w["y"] <= y < w["y"] + w["h"]):
-                return w
+            top = w["id"]
+            for _ in range(8):
+                parent = self._tree(top)[0]
+                if not parent or parent == self.root:
+                    break
+                top = parent
+            frames[top] = w
+        for wid in reversed(self._tree(self.root)[1]):
+            a = self.XWindowAttributes()
+            if (not self.X.XGetWindowAttributes(self.dpy, wid, self.ct.byref(a)) or a.map_state != 2 or a.c_class != 1
+                    or not (a.x <= x < a.x + a.width and a.y <= y < a.y + a.height)):
+                continue                          # gone, hidden, input-only helper, or elsewhere
+            w = frames.get(wid)
+            if w:
+                if w["kind"] == "desktop":
+                    return None
+                if w["x"] <= x < w["x"] + w["w"] and w["y"] <= y < w["y"] + w["h"]:
+                    return w                      # (not in the invisible shadow margin some apps keep around themselves)
+            elif a.override_redirect:
+                cls = [p for p in self._text(wid, "WM_CLASS").split("\0") if p]
+                return {"id": wid, "title": self._text(wid, "_NET_WM_NAME") or self._text(wid, "WM_NAME"),
+                        "app": cls[-1] if cls else "", "x": a.x, "y": a.y, "w": a.width, "h": a.height, "kind": "popup",
+                        "desktop": 0xFFFFFFFF, "pid": (self._numbers(wid, "_NET_WM_PID") or [0])[0],
+                        "minimized": False, "active": False}
         return None
 
     def dpi(self) -> int:
@@ -4406,6 +4451,8 @@ def arm_point(ax: ArmX, x: int, y: int, real: bool = False) -> tuple:
 def arm_title(win) -> str:
     if not win:
         return "no window"
+    if win.get("kind") == "popup":
+        return f"a menu or pop-up of {win['app']}" if win["app"] else "a menu or pop-up"
     return f"\"{win['title'][:70]}\" ({win['app']})" if win["title"] else f"({win['app'] or hex(win['id'])})"
 
 
@@ -4448,13 +4495,15 @@ def arm_ancestors() -> set:
     return pids
 
 
+def arm_is_own_terminal(win) -> bool:
+    """Is this window the terminal (program) the command runs in?"""
+    own = os.environ.get("WINDOWID", "")
+    return bool(win) and ((own.isdigit() and win["id"] == int(own)) or bool(win["pid"] and win["pid"] in arm_ancestors()))
+
+
 def arm_own_terminal(ax: ArmX, args, what: str):
     """Keys sent while the agent's own terminal has the focus would be typed into the agent itself."""
-    win = ax.active()
-    if getattr(args, "here", False) or not win:
-        return
-    own = os.environ.get("WINDOWID", "")
-    if (own.isdigit() and win["id"] == int(own)) or (win["pid"] and win["pid"] in arm_ancestors()):
+    if not getattr(args, "here", False) and arm_is_own_terminal(ax.active()):
         raise CellError(f"the focused window belongs to the terminal this command runs in, so the {what} would be "
                         f"typed into it.\n  name the target:  cell arm {args.action} … --window chrome     "
                         f"(cell arm windows lists them)\n  really here:      add --here")
@@ -4546,13 +4595,20 @@ def arm_click_picture(ax: ArmX, ac: dict, sx: int, sy: int) -> str:
     return str(path)
 
 
-def arm_on_window(ax: ArmX, name: str, sx: int, sy: int, what: str = "that spot") -> dict:
-    """-w NAME on a pointer action: the spot must really show that window (a popup may cover it)."""
+def arm_on_window(ax: ArmX, name: str, target: dict, sx: int, sy: int, what: str = "that spot") -> dict:
+    """-w NAME on a pointer action: the spot must really show that app. Fine: the window itself,
+    another window of the same app, its own menu or pop-up. Refused: anything else on top of it
+    (another app's window, a notification bubble), or a spot outside the window."""
     top = ax.under(sx, sy)
-    if top and any(top["id"] == w["id"] for w in arm_match(ax.windows(everything=True), name)):
+    if top and top["kind"] == "popup":
+        if (top["pid"] and top["pid"] == target["pid"]) or arm_is_app(top, [target["app"]]):
+            return top
+    elif top and any(top["id"] == w["id"] for w in arm_match(ax.windows(everything=True), name)):
         return top
-    raise CellError(f"{what} is not on '{name}': it shows {arm_title(top) if top else 'the desktop background'}. "
-                    f"Take a new screenshot of the window (cell arm look -w {shlex.quote(name)}) and use a spot inside it")
+    shows = "the desktop background" if not top else f"a pop-up of {top['app'] or 'another app'}" if top["kind"] == "popup" \
+        else arm_title(top)                       # (top["kind"] is always set by ArmX.under and ArmX.window)
+    raise CellError(f"{what} is not on '{name}': it shows {shows}. Take a new screenshot "
+                    f"(cell arm look -w {shlex.quote(name)}) and use a spot inside the window")
 
 
 def arm_tesseract() -> str:
@@ -4565,15 +4621,19 @@ def arm_tesseract() -> str:
 
 
 def arm_ocr_langs(exe: str, ac: dict) -> str:
+    """Languages to read: [arm] ocr_lang, else the installed ones (English and the language of
+    this desktop first; six at most, each one makes reading slower)."""
     if ac["ocr_lang"]:
         return str(ac["ocr_lang"])
     try:
         out = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, timeout=20).stdout
     except (OSError, subprocess.TimeoutExpired):
         return "eng"
+    mine = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "")[:2].lower()
+    mine = {"es": "spa", "zh": "chi", "bg": "bul", "lv": "lav", "sk": "slk", "en": "eng"}.get(mine, mine)
     langs = sorted((ln.strip() for ln in out.splitlines()[1:] if ln.strip() and ln.strip() not in ("osd", "equ")),
-                   key=lambda name: name != "eng")
-    return "+".join(langs[:4]) or "eng"
+                   key=lambda name: (name != "eng", not (mine and name.startswith(mine)), name))
+    return "+".join(langs[:6]) or "eng"
 
 
 def arm_read_text(ax: ArmX, ac: dict, rect: tuple) -> list:
@@ -4645,6 +4705,10 @@ def arm_text_area(ax: ArmX, args, win=None) -> tuple:
     Returns (rectangle, window or None, how to say the same search again)."""
     if not win and not args.screen:
         win = ax.active()
+        if arm_is_own_terminal(win):              # it would read this very command line and find the words in it
+            raise CellError("the active window is the terminal this command runs in. Say where to look:\n"
+                            f"  one window:    cell arm {args.action} … -w NAME      (cell arm windows lists them)\n"
+                            f"  every window:  cell arm {args.action} … --screen")
     if win:
         again = f" -w {shlex.quote(args.window)}" if args.window else ""
         return (win["x"], win["y"], win["w"], win["h"]), win, again
@@ -4652,7 +4716,9 @@ def arm_text_area(ax: ArmX, args, win=None) -> tuple:
 
 
 def arm_text_spot(ax: ArmX, ac: dict, text: str, args, win=None) -> tuple:
-    """Where to click for click --text: the one place that says it, or an error that lists the places."""
+    """Where to click for click --text. It clicks on its own only when exactly one label says
+    exactly these words. Words found inside other text ("Allow" in "Don't allow", "OK" in "Book")
+    are listed for --nth instead: a look-alike must never be clicked silently."""
     rect, win, again = arm_text_area(ax, args, win)
     where = f"in {arm_title(win)}" if win else "on the screen"
     segs = arm_read_text(ax, ac, rect)
@@ -4665,16 +4731,20 @@ def arm_text_spot(ax: ArmX, ac: dict, text: str, args, win=None) -> tuple:
                         + f"\n  see everything that was read:  cell arm find{again}"
                         + ("\n  it is in another window:       add -w NAME, or --screen for all of them" if win and not args.window else "")
                         + "\n  or point yourself:             cell arm look, then cell arm click X Y")
-    best = [d for d in hits if d["rank"] == hits[0]["rank"]]
     if args.nth is not None:
         if not 1 <= args.nth <= len(hits):
             raise CellError(f"--nth {args.nth}: \"{text}\" is in {len(hits)} place{'s' if len(hits) != 1 else ''} {where} "
                             f"(1 to {len(hits)})")
         return hits[args.nth - 1], len(hits)
-    if len(best) > 1:
-        listing = "\n".join(f"  {i}  screen {d['x']},{d['y']}  {d['line'][:70]}" for i, d in enumerate(hits, 1))
+    exact = [d for d in hits if d["rank"] == 0]
+    if len(exact) == 1:
+        return exact[0], len(hits)
+    listing = "\n".join(f"  {i}  screen {d['x']},{d['y']}  {d['line'][:70]}" + ("   <- says exactly this" if d["rank"] == 0 else "")
+                        for i, d in enumerate(hits, 1))
+    if exact:
         raise CellError(f"\"{text}\" is in {len(hits)} places {where}; say which one with --nth N:\n{listing}")
-    return best[0], len(hits)
+    raise CellError(f"nothing {where} says exactly \"{text}\". The words are inside other text; if one of these is "
+                    f"what you mean, pick it with --nth N:\n{listing}")
 
 
 def arm_relook(ax: ArmX, ac: dict) -> dict:
@@ -4895,18 +4965,24 @@ def arm_wait(ax: ArmX, args) -> dict:
             took = time.time() - start
             return {"waited": round(took, 1), "window": win["title"],
                     "text": f"window is there after {took:.1f}s: {arm_title(win)}"}
-        if not ax.activate(win):                  # watched on the screen: nothing may cover it
-            raise CellError(f"could not bring {arm_title(win)} to the front to watch it")
+        with arm_lock():                          # watched on the screen: nothing may cover it. Raising a window
+            if not ax.activate(win):              # changes what other agents click on, so it takes its turn
+                raise CellError(f"could not bring {arm_title(win)} to the front to watch it")
         time.sleep(0.2)
     if args.still:
         if not win and not args.screen:           # the window being worked in; other windows may never be still
             win = ax.active()
+            if arm_is_own_terminal(win):
+                raise CellError("the active window is the terminal this command runs in (it changes while the agent "
+                                "works). Say what to watch:  cell arm wait --still -w NAME   or   --screen")
         sw, sh = ax.size()
         last = area = None
         while True:
             now_win = ax.window(win["id"]) if win else None
             if win and not now_win:
                 raise CellError(f"{arm_title(win)} closed while waiting for it to be still")
+            if now_win and now_win["minimized"]:
+                raise CellError(f"{arm_title(win)} is minimized, so there is nothing to watch: cell arm focus brings it back")
             x, y, w, h = (now_win["x"], now_win["y"], now_win["w"], now_win["h"]) if now_win else (0, 0, sw, sh)
             x, y, w, h = max(0, x), max(0, y), min(sw, x + w) - max(0, x), min(sh, y + h) - max(0, y)
             if w < 4 or h < 4:
@@ -4934,6 +5010,12 @@ def arm_wait(ax: ArmX, args) -> dict:
 def arm_run(ax: ArmX, args, ac: dict) -> dict:
     """One arm action. Returns what happened: 'text' for people and agents, the rest for --json."""
     act = args.action
+    for opt, flag in (("window", "-w"), ("text", "--text"), ("gone", "--gone")):
+        if getattr(args, opt, None) is not None and not str(getattr(args, opt)).strip():
+            raise CellError(f"{flag} is empty: it needs a name or some words (an unset shell variable?)")
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and not 0 <= timeout <= 3600:  # also catches nan, which no loop would ever outlast
+        raise CellError("--timeout takes seconds, 0 to 3600")
     if act == "look":
         if args.window:
             win = arm_focus(ax, args.window)
@@ -5021,7 +5103,7 @@ def arm_run(ax: ArmX, args, ac: dict) -> dict:
         target = None
 
     def on(sx, sy, what="that spot"):             # the window a pointer action lands on (checked when -w was given)
-        return arm_on_window(ax, args.window, sx, sy, what) if target else ax.under(sx, sy)
+        return arm_on_window(ax, args.window, target, sx, sy, what) if target else ax.under(sx, sy)
     if act == "move":
         x, y = arm_numbers(args.xy, (2,), "cell arm move X Y")
         sx, sy = arm_point(ax, x, y, args.real)
@@ -5038,10 +5120,10 @@ def arm_run(ax: ArmX, args, ac: dict) -> dict:
             raise CellError("--nth and --screen go with --text:  cell arm click --text \"Send\" --nth 2")
         held = arm_combo(args.hold) if args.hold else []
         codes = ax.combo_codes(held) if held else []
-        places = 0
+        places, line = 0, ""
         if args.text:
             hit, places = arm_text_spot(ax, ac, args.text, args, (ax.window(target["id"]) or target) if target else None)
-            sx, sy = hit["x"], hit["y"]
+            sx, sy, line = hit["x"], hit["y"], hit["line"]
         elif nums:
             sx, sy = arm_point(ax, nums[0], nums[1], args.real)
         else:
@@ -5063,10 +5145,11 @@ def arm_run(ax: ArmX, args, ac: dict) -> dict:
         kind = {1: "", 2: "middle-", 3: "right-"}[button] + {1: "click", 2: "double-click", 3: "triple-click"}[count]
         arm_record({"do": kind, "screen": [sx, sy], "text": args.text or None, "hold": args.hold or None,
                     "window": arm_title(win)[:80], "picture": picture or None})
-        where = (f"\"{args.text}\"" + (f" ({places} places have it)" if places > 1 else "") if args.text
+        where = (f"\"{args.text}\"" + (f" in \"{line[:60]}\"" if arm_word_key(line) != arm_word_key(args.text) else "")
+                 + (f" ({places} places have it)" if places > 1 else "") if args.text
                  else f"{nums[0]},{nums[1]}" if nums else "the pointer")
         return {"screen": [sx, sy], "button": button, "count": count, "window": arm_title(win),
-                "active": arm_title(ax.active()), "picture": picture or None,
+                "active": arm_title(ax.active()), "picture": picture or None, "matched": line or None,
                 "text": f"{kind}{' with ' + args.hold if args.hold else ''} at {where} (screen {sx},{sy}) on {arm_title(win)}"
                         f" · active window: {arm_title(ax.active())}"}
     if act == "drag":
@@ -5211,14 +5294,10 @@ def arm_argv(argv: list) -> list:
     return argv[:2] + words + after + opts
 
 
-def arm_skill_stale(p: Path) -> bool:
-    """Is this copy of the /arm skill an older text that cell wrote? (An edited copy without the
-    'managed by cell' line belongs to its owner and is left alone.)"""
-    try:
-        text = p.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return text != ARM_SKILL and (ARM_SKILL_MARK in text or hashlib.sha256(text.encode()).hexdigest() in ARM_SKILL_OLD)
+def arm_skill_managed(text: str) -> bool:
+    """Did cell write this /arm skill text? (An edited copy without the 'managed by cell' line
+    belongs to its owner and is left alone.)"""
+    return ARM_SKILL_MARK in text or hashlib.sha256(text.encode()).hexdigest() in ARM_SKILL_OLD
 
 
 def write_arm_skill() -> Path:
@@ -5235,16 +5314,24 @@ def write_arm_skill() -> Path:
 def refresh_arm_skill(env_dir=None):
     """A newer cell brings a newer /arm skill: bring the seed (env_dir=None) or one env's copy up to
     date. Seed files are otherwise never overwritten, so without this an env keeps the first text
-    it ever got. Nothing happens where the arm was never set up."""
+    it ever got. An env follows the seed, also when the owner wrote their own seed text. Nothing
+    happens where the arm was never set up. Runs on every launch, so it never raises."""
     seed = seed_dir("claude") / "skills" / "arm" / "SKILL.md"
-    if not seed.is_file():
-        return
-    with contextlib.suppress(OSError):
+    try:
+        if not seed.is_file():
+            return
+        text = seed.read_text(encoding="utf-8")
         if env_dir is None:
-            if arm_skill_stale(seed):
+            if text != ARM_SKILL and arm_skill_managed(text):
                 write_arm_skill()
-        elif arm_skill_stale(Path(env_dir) / "skills" / "arm" / "SKILL.md"):
-            (Path(env_dir) / "skills" / "arm" / "SKILL.md").write_text(ARM_SKILL, encoding="utf-8")
+            return
+        copy = Path(env_dir) / "skills" / "arm" / "SKILL.md"
+        if copy.is_file():
+            mine = copy.read_text(encoding="utf-8")
+            if mine != text and arm_skill_managed(mine):
+                copy.write_text(text, encoding="utf-8")
+    except (OSError, ValueError):                 # unreadable or not text: leave it as it is
+        pass
 
 
 def arm_help_lines():

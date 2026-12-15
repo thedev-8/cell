@@ -408,6 +408,9 @@ class FakeScreen:
     def under(self, x, y):
         return next((w for w in self.wins if w["x"] <= x < w["x"] + w["w"] and w["y"] <= y < w["y"] + w["h"]), None)
 
+    def active(self):
+        return getattr(self, "act", None)
+
 
 def slow_scale(data, w, h, u, n):
     """The obvious way to shrink an image by u/n: average each output pixel's n x n samples."""
@@ -499,15 +502,66 @@ class ArmTests(FakeHome):
 
     def test_pointer_actions_on_a_named_window_refuse_a_covered_spot(self):
         ax = FakeScreen()
-        ax.wins = [{"id": 0x500001, "app": "Popup", "title": "Sign in", "x": 300, "y": 300, "w": 200, "h": 100},
-                   {"id": 0x500002, "app": "Google-chrome", "title": "Shop", "x": 0, "y": 0, "w": 1000, "h": 800}]
-        self.assertEqual(cell.arm_on_window(ax, "chrome", 50, 50)["id"], 0x500002)
-        with self.assertRaises(cell.CellError) as e:              # the popup covers that part of Chrome
-            cell.arm_on_window(ax, "chrome", 350, 350)
+        chrome = {"id": 0x500002, "app": "Google-chrome", "title": "Shop", "x": 0, "y": 0, "w": 1000, "h": 800,
+                  "kind": "window", "pid": 4242}
+        ax.wins = [{"id": 0x500009, "app": "", "title": "", "x": 600, "y": 100, "w": 150, "h": 200, "kind": "popup", "pid": 4242},
+                   {"id": 0x500008, "app": "TelegramDesktop", "title": "", "x": 700, "y": 600, "w": 250, "h": 90,
+                    "kind": "popup", "pid": 777},
+                   {"id": 0x500001, "app": "Other", "title": "Sign in", "x": 300, "y": 300, "w": 200, "h": 100,
+                    "kind": "window", "pid": 55}, chrome]
+        self.assertEqual(cell.arm_on_window(ax, "chrome", chrome, 50, 50)["id"], 0x500002)
+        self.assertEqual(cell.arm_on_window(ax, "chrome", chrome, 650, 150)["kind"], "popup", "its own menu is fine")
+        with self.assertRaises(cell.CellError) as e:              # another app's window covers that part of Chrome
+            cell.arm_on_window(ax, "chrome", chrome, 350, 350)
         self.assertIn("Sign in", str(e.exception))
+        with self.assertRaises(cell.CellError) as e:              # so does another app's notification bubble
+            cell.arm_on_window(ax, "chrome", chrome, 750, 620)
+        self.assertIn("pop-up of TelegramDesktop", str(e.exception))
         with self.assertRaises(cell.CellError) as e:
-            cell.arm_on_window(ax, "chrome", 2000, 1500)
+            cell.arm_on_window(ax, "chrome", chrome, 2000, 1500)
         self.assertIn("desktop background", str(e.exception))
+
+    def test_click_by_text_never_takes_a_look_alike_silently(self):
+        def piece(text, x, y):
+            words, at = [], x
+            for t in text.split():
+                words.append({"t": t, "x": at, "y": y, "w": 10 * len(t), "h": 20, "sure": 90.0})
+                at += 10 * len(t) + 6
+            return {"text": text, "words": words, "x": x, "y": y, "w": at - x, "h": 20, "sure": 90.0}
+        ax, real = FakeScreen(), cell.arm_read_text
+        args = Namespace(action="click", window=None, screen=True, nth=None)
+        try:
+            # the reader missed the "Allow" button: only "Don't allow" is left on the screen
+            cell.arm_read_text = lambda *_: [piece("Don't allow", 100, 100), piece("Book a room", 100, 200)]
+            with self.assertRaises(cell.CellError) as e:
+                cell.arm_text_spot(ax, {}, "Allow", args)
+            self.assertIn("Don't allow", str(e.exception), "the look-alike is shown, not clicked")
+            self.assertIn("--nth", str(e.exception))
+            with self.assertRaises(cell.CellError):
+                cell.arm_text_spot(ax, {}, "ok", args)            # part of the word "Book": same rule
+            hit, places = cell.arm_text_spot(ax, {}, "Allow", Namespace(**{**vars(args), "nth": 1}))
+            self.assertEqual((hit["line"], places), ("Don't allow", 1), "picking it on purpose works")
+            cell.arm_read_text = lambda *_: [piece("Don't allow", 100, 100), piece("Allow", 300, 100)]
+            hit, places = cell.arm_text_spot(ax, {}, "allow", args)
+            self.assertEqual((hit["line"], hit["rank"], places), ("Allow", 0, 2), "one exact label: that one")
+            cell.arm_read_text = lambda *_: [piece("Send", 100, 100), piece("Send", 300, 100)]
+            with self.assertRaises(cell.CellError) as e:
+                cell.arm_text_spot(ax, {}, "Send", args)
+            self.assertIn("2 places", str(e.exception))
+            # no window named: the agent's own terminal is never read (it shows this very command)
+            ax.act = {"id": 0x700001, "pid": 0, "x": 0, "y": 0, "w": 800, "h": 600, "title": "Terminal", "app": "Xfce4-terminal"}
+            saved = os.environ.get("WINDOWID")
+            os.environ["WINDOWID"] = str(0x700001)
+            try:
+                with self.assertRaises(cell.CellError) as e:
+                    cell.arm_text_spot(ax, {}, "Send", Namespace(**{**vars(args), "screen": False}))
+                self.assertIn("-w NAME", str(e.exception))
+            finally:
+                os.environ.pop("WINDOWID")
+                if saved is not None:
+                    os.environ["WINDOWID"] = saved
+        finally:
+            cell.arm_read_text = real
 
     def test_waiting_for_a_window_that_was_never_there_is_an_error(self):
         ax = FakeScreen()
@@ -533,6 +587,14 @@ class ArmTests(FakeHome):
         seed.write_text("old seed\n<!-- managed by cell -->\n")
         cell.refresh_arm_skill()
         self.assertEqual(seed.read_text(), cell.ARM_SKILL)
+        seed.write_text("the owner's own seed text\n")           # no mark: cell leaves it, and envs follow it
+        copy.write_text("older\n<!-- managed by cell -->\n")
+        cell.refresh_arm_skill()
+        cell.refresh_arm_skill(self.tmp / "env")
+        self.assertEqual((seed.read_text(), copy.read_text()), ("the owner's own seed text\n",) * 2)
+        seed.write_bytes(b"\xff\xfe not text")                   # unreadable: no crash at launch
+        cell.refresh_arm_skill()
+        cell.refresh_arm_skill(self.tmp / "env")
         seed.unlink()
         copy.write_text("older\n<!-- managed by cell -->\n")
         cell.refresh_arm_skill(self.tmp / "env")
@@ -784,8 +846,11 @@ class ArmDesktopTests(FakeHome):
             self.assertEqual(len(found["found"]), 1, found)
             x, y = found["found"][0]["screen"]
             self.assertTrue(0 <= x < 600 and 0 <= y < 400, "inside the xterm, top left of the screen")
-            clicked = json.loads(self.arm("click", "--text", "PressHere", "--json").stdout)
+            r = self.arm("click", "--text", "PressHere", ok=False)   # it sits inside a longer line: listed, not clicked
+            self.assertIn("--nth", r.stderr)
+            clicked = json.loads(self.arm("click", "--text", "PressHere", "--nth", "1", "--json").stdout)
             self.assertTrue(abs(clicked["screen"][0] - x) <= 3 and abs(clicked["screen"][1] - y) <= 3)
+            self.assertIn("PressHere", clicked["matched"])
             r = self.arm("click", "--text", "NoSuchWordsAnywhere", ok=False)
             self.assertIn("no text", r.stderr)
             self.arm("key", "BackSpace", "--times", "10")
@@ -806,6 +871,10 @@ class ArmDesktopTests(FakeHome):
         self.assertIn("unknown key", r.stderr)
         r = self.arm("look", "--region", "5000", "5000", "10", "10", ok=False)
         self.assertIn("outside the last screenshot", r.stderr)
+        for words in (["wait", "--still", "--screen", "--timeout", "nan"], ["click", "--text", ""], ["click", "5", "5", "-w", ""],
+                      ["click", "5", "5", "--nth", "2"]):
+            r = self.arm(*words, ok=False)
+            self.assertEqual((r.returncode, "Traceback" in r.stderr), (1, False), r.stderr)
         r = self.arm("look", "-o", "/proc/nope/shot.png", ok=False)
         self.assertEqual((r.returncode, "Traceback" in r.stderr), (1, False), r.stderr)
         clicked = json.loads(self.arm("click", "--double", "40", "40", "--json").stdout)

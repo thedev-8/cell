@@ -419,8 +419,11 @@ How it works, in three steps:
    `sudo apt install tesseract-ocr` (more languages: `tesseract-ocr-lit`,
    `-deu`, …). The window is enlarged and read three ways at once; one of them
    keeps only dark ink, which is what makes a label inside a bordered button
-   readable. Without `-w NAME` it reads the active window, with `--screen`
-   every window. Everything else works without tesseract.
+   readable. Name the window with `-w NAME` (without it the active window
+   is read, unless that is the agent's own terminal; `--screen` reads every
+   window, slowly). It clicks by itself only when exactly one label says
+   exactly those words; "Allow" inside "Don't allow" is listed for `--nth N`,
+   never clicked silently. Everything else works without tesseract.
 
 Inside Claude Code every env gets an `/arm` skill (seeded from
 `~/.config/cell/seed/claude/skills/arm/`), so you can just say "open Chrome
@@ -443,8 +446,9 @@ What keeps it safe to leave on:
   same time never click by each other's pictures. They still share one
   pointer; the arm says so when another agent used it seconds ago.
 - `-w NAME` on click, move, drag and scroll brings that window to the front
-  first and refuses if the spot shows a different window, so a popup that
-  covers it cannot take the click.
+  first and refuses if the spot shows something else (another app's window
+  or notification bubble on top of it), so that cannot take the click. The
+  app's own menus and pop-ups are fine.
 - `cell arm log` shows what was done, with the window each action landed on.
   Every click keeps a small picture of what was pressed (the last 200), so
   you can see later what an agent agreed to. Typed text is never written to
