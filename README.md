@@ -420,12 +420,17 @@ What keeps it safe to leave on:
 
 - `cell arm off` stops every agent from seeing or touching the desktop;
   `cell arm on` brings it back.
-- `type` and `key` refuse to type into the terminal the agent itself runs in,
-  and say which window got the keys.
-- `open terminal` always starts a new terminal: an open one may be another
-  agent's session.
+- `type` and `key` say which window got the keys, refuse to type into the
+  terminal the agent itself runs in, and stop at once if the focus moves to
+  another window (the target closed, a dialog popped up).
+- A terminal may be another agent's session: `open terminal` always starts a
+  new one, and typing into or closing a terminal needs its app name or window
+  id, never just a word from its title.
+- Every agent keeps its own "last screenshot", so two agents working at the
+  same time never click by each other's pictures. They still share one
+  pointer; the arm says so when another agent used it seconds ago.
 - `cell arm log` shows what was done. Typed text is never written to the log,
-  only its length.
+  only its length. `--paste` gives the clipboard its old text back.
 - Screenshots live in `~/.cache/cell/arm/` (owner-only, the last 20), never
   in a project. Apps the arm starts do not inherit the agent's API keys.
 

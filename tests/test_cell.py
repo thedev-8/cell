@@ -402,6 +402,9 @@ class FakeScreen:
     def size(self):
         return self.wh
 
+    def windows(self):
+        return self.wins
+
 
 def slow_scale(data, w, h, u, n):
     """The obvious way to shrink an image by u/n: average each output pixel's n x n samples."""
@@ -426,6 +429,8 @@ class ArmTests(FakeHome):
             u, n = cell.arm_fit(w, h, 1568, 1150000)
             self.assertLessEqual(max(w * u // n, h * u // n), 1568)
             self.assertLessEqual((w * u // n) * (h * u // n), 1150000)
+        u, n = cell.arm_fit(7680, 4, 1568, 1150000)               # a thin strip never shrinks to nothing
+        self.assertGreaterEqual(4 * u // n, 1)
 
     def test_shrinking_matches_the_slow_way(self):
         rnd = random.Random(7)
@@ -486,13 +491,33 @@ class ArmTests(FakeHome):
         with self.assertRaises(cell.CellError):
             cell.arm_char_keysym("\x01")
 
-    def test_text_that_starts_with_a_dash_is_text(self):
-        self.assertEqual(cell.rewrite_argv(["arm", "type", "-hello", "--enter", "-w", "chrome"]),
+    def test_options_and_words_in_any_order_and_dash_text_is_text(self):
+        parser = cell.build_parser()
+        sort = cell.arm_argv
+        self.assertEqual(sort(["arm", "type", "-hello", "--enter", "-w", "chrome"]),
                          ["arm", "type", "--enter", "-w", "chrome", "--", "-hello"])
-        self.assertEqual(cell.rewrite_argv(["arm", "key", "-"]), ["arm", "key", "--", "-"])
-        self.assertEqual(cell.rewrite_argv(["arm", "type", "plain", "--paste"]), ["arm", "type", "plain", "--paste"])
-        args, unknown = cell.build_parser().parse_known_args(["arm", "type", "--enter", "-w", "chrome"])
+        self.assertEqual(sort(["arm", "type", "hi", "--enter", "there"]), ["arm", "type", "--enter", "--", "hi", "there"])
+        self.assertEqual(sort(["arm", "key", "-"]), ["arm", "key", "--", "-"])
+        self.assertEqual(sort(["arm", "key", "ctrl+l", "--times", "3", "Return"]),
+                         ["arm", "key", "--times", "3", "--", "ctrl+l", "Return"])
+        self.assertEqual(sort(["arm", "type", "--delay=5", "a"]), ["arm", "type", "--delay=5", "--", "a"])
+        with self.assertRaises(cell.CellError) as e:              # a mistyped option is never typed as text
+            sort(["arm", "type", "-1 vote", "--windw", "chrome", "--enter"])
+        self.assertIn("--windw", str(e.exception))
+        self.assertEqual(sort(["arm", "type", "--", "--windw"]), ["arm", "type", "--", "--windw"])
+        self.assertEqual(sort(["arm", "click", "--double", "40", "50"]), ["arm", "click", "40", "50", "--double"])
+        self.assertEqual(sort(["arm", "click", "--", "40", "50"]), ["arm", "click", "40", "50"])
+        self.assertEqual(sort(["arm", "scroll", "--at", "10", "20", "down", "5"]),
+                         ["arm", "scroll", "down", "5", "--at", "10", "20"])
+        self.assertEqual(sort(["arm", "open", "chrome", "--new", "https://example.com"]),
+                         ["arm", "open", "chrome", "--new", "--", "https://example.com"])
+        self.assertEqual(sort(["arm", "open", "google-chrome", "--incognito"]),
+                         ["arm", "open", "google-chrome", "--", "--incognito"])
+        self.assertEqual(sort(["add", "x"]), ["add", "x"], "other commands are left alone")
+        args, unknown = parser.parse_known_args(["arm", "type", "--enter", "-w", "chrome"])
         self.assertEqual((args.action, args.enter, args.window, unknown), ("type", True, "chrome", []))
+        args, unknown = parser.parse_known_args(sort(["arm", "scroll", "--at", "10", "20", "down", "5"]))
+        self.assertEqual((args.direction, args.amount, args.at, unknown), ("down", ["5"], ["10", "20"], []))
 
     def test_a_position_in_the_screenshot_becomes_screen_pixels(self):
         ax = FakeScreen()
@@ -501,7 +526,7 @@ class ArmTests(FakeHome):
         self.assertIn("cell arm look", str(e.exception), "no screenshot yet: say how to take one")
         view = {"display": ":fake", "sw": 2560, "sh": 1600, "x": 0, "y": 0, "w": 2560, "h": 1600, "u": 1, "n": 2,
                 "iw": 1280, "ih": 800, "file": "look.png"}
-        cell.arm_write(cell.arm_dir() / "state.json", json.dumps(view).encode())
+        cell.arm_write(cell.arm_view_path(), json.dumps(view).encode())
         self.assertEqual(cell.arm_point(ax, 0, 0), (1, 1), "the middle of the 2x2 block the pixel shows")
         self.assertEqual(cell.arm_point(ax, 640, 400), (1281, 801))
         self.assertEqual(cell.arm_point(ax, 1279, 799), (2559, 1599))
@@ -512,11 +537,38 @@ class ArmTests(FakeHome):
         with self.assertRaises(cell.CellError):
             cell.arm_point(FakeScreen(1920, 1080), 10, 10)        # the screen changed since the screenshot
         zoom = {**view, "x": 400, "y": 300, "w": 300, "h": 200, "u": 1, "n": 1, "iw": 300, "ih": 200}
-        cell.arm_write(cell.arm_dir() / "state.json", json.dumps(zoom).encode())
+        cell.arm_write(cell.arm_view_path(), json.dumps(zoom).encode())
         self.assertEqual(cell.arm_point(ax, 10, 20), (410, 320), "after a zoom, positions are inside the zoomed part")
         third = {**view, "sw": 1920, "sh": 1080, "w": 1920, "h": 1080, "u": 2, "n": 3, "iw": 1280, "ih": 720}
-        cell.arm_write(cell.arm_dir() / "state.json", json.dumps(third).encode())
+        cell.arm_write(cell.arm_view_path(), json.dumps(third).encode())
         self.assertEqual(cell.arm_point(FakeScreen(1920, 1080), 1279, 719), (1919, 1079))
+
+    def test_each_agent_keeps_its_own_last_screenshot(self):
+        view = {"display": ":fake", "sw": 2560, "sh": 1600, "x": 0, "y": 0, "w": 2560, "h": 1600, "u": 1, "n": 2,
+                "iw": 1280, "ih": 800, "file": "a.png"}
+        saved = {k: os.environ.pop(k, None) for k in ("CELL_ARM_OWNER", "CLAUDE_CODE_SESSION_ID")}
+        try:
+            os.environ["CELL_ARM_OWNER"] = "agent-a"
+            cell.arm_write(cell.arm_view_path(), json.dumps(view).encode())
+            os.environ["CELL_ARM_OWNER"] = "agent-b"              # b zooms into a small part at full size
+            cell.arm_write(cell.arm_view_path(), json.dumps({**view, "x": 900, "y": 700, "w": 300, "h": 200,
+                                                              "n": 1, "iw": 300, "ih": 200}).encode())
+            self.assertEqual(cell.arm_point(FakeScreen(), 100, 100), (1000, 800))
+            self.assertEqual(cell.arm_shared(acting=True), "")
+            os.environ["CELL_ARM_OWNER"] = "agent-a"
+            self.assertEqual(cell.arm_point(FakeScreen(), 100, 100), (201, 201), "a still clicks by its own picture")
+            self.assertIn("another agent", cell.arm_shared(acting=True), "and is told the arm is shared")
+            os.environ["CELL_ARM_OWNER"] = "../../etc x"
+            self.assertEqual(cell.arm_view_path().parent, cell.arm_dir(), "an odd owner name cannot leave the folder")
+            cell.arm_write(cell.arm_view_path(), b'{"iw": 10}')   # a damaged record counts as no screenshot
+            with self.assertRaises(cell.CellError) as e:
+                cell.arm_point(FakeScreen(), 1, 1)
+            self.assertIn("cell arm look", str(e.exception))
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
 
     def test_windows_are_found_by_app_then_title(self):
         wins = [{"id": 0x400001, "app": "Xfce4-terminal", "title": "Terminal - chrome notes"},
@@ -529,13 +581,34 @@ class ArmTests(FakeHome):
         self.assertEqual(cell.arm_match(wins, "firefox"), [])
         self.assertTrue(cell.arm_is_app(wins[1], ["google-chrome"]))
         self.assertFalse(cell.arm_is_app(wins[0], ["google-chrome"]))
+        self.assertEqual([w["id"] for w in cell.arm_match(wins, "terminal")], [0x400001])
+        # Chrome is closed: 'chrome' must not fall back to a terminal that has the word in its title
+        self.assertEqual(cell.arm_match([wins[0], wins[2]], "chrome"), [])
+        ax = FakeScreen()
+        ax.wins = [wins[0], wins[2]]
+        self.assertEqual(cell.arm_pick(ax, "notes")["id"], 0x400001, "looking at it by title is fine")
+        with self.assertRaises(cell.CellError) as e:              # typing into it by title alone is not
+            cell.arm_pick(ax, "notes", keys=True)
+        self.assertIn("0x400001", str(e.exception), "the error says how to name it for sure")
+        self.assertEqual(cell.arm_pick(ax, "0x400001", keys=True)["id"], 0x400001)
+        self.assertEqual(cell.arm_pick(ax, "saved", keys=True)["id"], 0x400003, "other apps are picked by title")
 
     def test_started_apps_do_not_get_the_agents_keys(self):
-        drop = ("OPENAI_API_KEY", "GITHUB_TOKEN", "PGPASSWORD", "AWS_SECRET_ACCESS_KEY", "CLAUDE_CONFIG_DIR",
-                "ANTHROPIC_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS")
-        keep = ("HOME", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK")
-        self.assertEqual([n for n in drop if not cell.ARM_SECRET_ENV.search(n)], [])
-        self.assertEqual([n for n in keep if cell.ARM_SECRET_ENV.search(n)], [])
+        drop = ("OPENAI_API_KEY", "OPENAI_APIKEY", "API_KEYS", "GITHUB_TOKEN", "GH_PAT", "PGPASSWORD", "DB_PASS",
+                "AWS_SECRETS", "AWS_SECRET_ACCESS_KEY", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
+                "GOOGLE_APPLICATION_CREDENTIALS", "SENTRY_DSN", "DATABASE_URL")
+        keep = ("HOME", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "LANG")
+        saved = dict(os.environ)
+        try:
+            os.environ.update({n: "x" for n in drop + keep})
+            os.environ["DATABASE_URL"] = "postgres://user:hunter2@db.example/app"   # dropped for what it holds
+            env = cell.arm_app_env(":7")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertEqual([n for n in drop if n in env], [])
+        self.assertEqual([n for n in keep if n not in env], [])
+        self.assertEqual(env["DISPLAY"], ":7")
 
     def test_off_stops_every_action_and_setup_seeds_the_skill_once(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -602,7 +675,7 @@ class ArmDesktopTests(FakeHome):
         self.assertIn("outside the last screenshot", r.stderr)
         # no window manager here: the keys go to the window under the pointer, the xterm
         self.arm("type", "Hello, Arm! 123 @#$%^&*()_+{}|:<>?~", "--enter")
-        self.arm("type", "ąčę ž € 你好 привет", "--enter")
+        self.arm("type", "ÀÉ ąčę Ž € 你好 Привет", "--enter")
         self.arm("type", "-dash first")
         self.arm("key", "Return", "ctrl+d")
         for _ in range(50):
@@ -610,7 +683,8 @@ class ArmDesktopTests(FakeHome):
                 break
             time.sleep(0.1)
         self.assertEqual(self.typed.read_text().splitlines(),
-                         ["Hello, Arm! 123 @#$%^&*()_+{}|:<>?~", "ąčę ž € 你好 привет", "-dash first"])
+                         ["Hello, Arm! 123 @#$%^&*()_+{}|:<>?~", "ÀÉ ąčę Ž € 你好 Привет", "-dash first"],
+                         "capitals outside the keyboard layout stay capitals")
         zoom = json.loads(self.arm("look", "--region", "0", "0", "200", "100", "--json").stdout)
         self.assertEqual((zoom["area"], zoom["image"]), ([0, 0, 300, 150], [300, 150]))
         log = self.arm("log").stdout
@@ -618,6 +692,11 @@ class ArmDesktopTests(FakeHome):
         self.assertNotIn("Hello", log, "typed text is never written to the log")
         r = self.arm("key", "ctrl+nosuchkey", ok=False)
         self.assertIn("unknown key", r.stderr)
+        r = self.arm("look", "--region", "5000", "5000", "10", "10", ok=False)
+        self.assertIn("outside the last screenshot", r.stderr)
+        r = self.arm("look", "-o", "/proc/nope/shot.png", ok=False)
+        self.assertEqual((r.returncode, "Traceback" in r.stderr), (1, False), r.stderr)
+        self.assertEqual(json.loads(self.arm("click", "--double", "40", "40", "--json").stdout)["count"], 2)
 
 
 if __name__ == "__main__":
