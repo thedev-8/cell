@@ -20,6 +20,7 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 | Git | Env dirs get committed (they hold your logins) | Added to `.git/info/exclude` automatically, from any subfolder or worktree; `doctor` flags leaks |
 | Health check | — | `cell doctor` |
 | Voice input | — | `cell voice`: speak prompts, transcribe voice notes, local Whisper or any speech API |
+| Using the desktop | — | `cell arm`: the agent takes a screenshot, clicks, types and opens apps on your X11 desktop; nothing to install |
 | Migrate from helo | — | `cell import` reads your helo config and `.helo.toml` instances |
 | Your projects' API keys | — | `cell vault`: every key stored once as `provider/api`; `use` writes a project's `.env` and git-ignores it |
 | Find an old conversation | — | `cell sessions --find WORDS`: full-text search over every project's sessions; a `/recall` skill lets the agent look things up itself |
@@ -187,6 +188,8 @@ cell runtime [list|add|install|remove]
 cell hooks [list|set|remove|import]
 cell templates [list|show]           personas: coding, assistant, devops + ~/.config/cell/templates/*.md
 cell voice [setup|listen|transcribe FILE…]   speak prompts, transcribe voice notes (local or API)
+cell arm [look|click|move|drag|scroll|type|key|windows|focus|close|open|wait|on|off|log|setup]
+                                     the agent's eyes and hands on the desktop (cell arm ACTION -h)
 cell sessions [n] [--all] [-n N]     sessions in this folder with titles; type a number to open
 cell sessions [n] --find WORDS       search what was said in the sessions of every project
 cell sessions --read ID [--find W]   print one session's conversation (only around the matches)
@@ -200,8 +203,8 @@ cell import [dir] [--config helo.toml] [--recursive] [--force] [--dry-run]
 ```
 
 `keys`, `provider`, `runtime`, `hooks`, `templates` and `vault` list by default;
-`cell voice` alone shows the voice setup. A mistyped name gets a "did you
-mean" with the valid choices.
+`cell voice` alone shows the voice setup, `cell arm` alone the arm's. A
+mistyped name gets a "did you mean" with the valid choices.
 
 ## Key vault
 
@@ -380,6 +383,58 @@ mono. A custom recorder is one config line:
 checks the engine, model and recorder; `listen` refuses a recording that is
 pure silence (typical for a VM without audio input enabled).
 
+## Desktop arm
+
+An agent in a terminal has no pointer: it cannot press a button in Chrome or
+see what a window shows. `cell arm` gives it eyes and hands on your desktop.
+
+```bash
+cell arm setup                        # checks the desktop, seeds the /arm skill for claude envs
+cell arm open chrome                  # focuses Chrome if it is open, starts it otherwise
+cell arm look                         # screenshot -> prints a PNG path the agent reads
+cell arm click 412 96 --look          # click that spot of the screenshot, then a new screenshot
+cell arm type "hello" --enter -w chrome   # type into a window (--paste for long text)
+cell arm key ctrl+l                   # keys: ctrl+a Delete, alt+Tab, F5, Return, --times 3
+cell arm scroll down 5 --at 600 400   # also: move X Y, drag X1 Y1 X2 Y2, click --right/--double/--hold ctrl
+cell arm windows                      # open windows; focus NAME, close NAME
+cell arm wait --still                 # until the screen stops changing; --window NAME, --gone NAME, or seconds
+```
+
+How it works, in three steps:
+
+1. **Look.** The screenshot is shrunk to a size every model reads without
+   resizing it again (a 2560x1600 screen becomes 1280x800), and the pointer
+   is drawn on it as a red cross.
+2. **Point.** Every `X Y` the agent passes is a pixel position in the last
+   screenshot it took. The arm converts it to real screen pixels, so nobody
+   does scaling math. `--real` takes real pixels instead.
+3. **Check.** `--look` on any action takes a fresh screenshot right after it.
+   Small text: `cell arm look --window NAME` (one window, sharper) or
+   `--region X Y W H` (zoom into part of the last screenshot).
+
+Inside Claude Code every env gets an `/arm` skill (seeded from
+`~/.config/cell/seed/claude/skills/arm/`), so you can just say "open Chrome
+and press the blue button". Other runtimes: `cell arm -h` explains itself.
+
+What keeps it safe to leave on:
+
+- `cell arm off` stops every agent from seeing or touching the desktop;
+  `cell arm on` brings it back.
+- `type` and `key` refuse to type into the terminal the agent itself runs in,
+  and say which window got the keys.
+- `open terminal` always starts a new terminal: an open one may be another
+  agent's session.
+- `cell arm log` shows what was done. Typed text is never written to the log,
+  only its length.
+- Screenshots live in `~/.cache/cell/arm/` (owner-only, the last 20), never
+  in a project. Apps the arm starts do not inherit the agent's API keys.
+
+It drives Linux X11 desktops through `libX11` and `libXtst`, which a desktop
+already has; cell itself stays one stdlib-only file. Wayland does not let a
+program see the screen or move the pointer, so there the arm says so and
+stops. An agent started outside the desktop session (a service) has no
+`DISPLAY`: `cell arm setup --display :0` points the arm at the desktop.
+
 ## Your config
 
 `~/.config/cell/config.toml` (override with `$CELL_HOME`). Plain TOML, hand-editable, chmod 600:
@@ -418,6 +473,12 @@ stop = "..."
 engine = "local"             # or "api"
 model = "small"
 language = ""                # auto-detect
+
+[arm]                        # written by `cell arm setup` / `cell arm on|off`
+enabled = true
+display = ""                 # "" = $DISPLAY; ":0" for agents started outside the desktop session
+max_edge = 1568              # screenshots: longest side ...
+max_pixels = 1150000         # ... and total pixels a model reads without resizing
 ```
 
 ## API key priority
@@ -448,6 +509,10 @@ reused as they are; cell only touches the keys it manages.
 ```bash
 python3 -I -m unittest discover -s tests -v   # offline, in a temporary fake home
 ```
+
+The arm's pointer and keyboard tests run on a private, invisible X server
+(Xvfb) and are skipped where `Xvfb` or `xterm` is missing. Your real desktop
+is never touched.
 
 ## License
 
