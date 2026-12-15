@@ -393,11 +393,13 @@ cell arm setup                        # checks the desktop, seeds the /arm skill
 cell arm open chrome                  # focuses Chrome if it is open, starts it otherwise
 cell arm look                         # screenshot -> prints a PNG path the agent reads
 cell arm click 412 96 --look          # click that spot of the screenshot, then a new screenshot
+cell arm click --text "Allow" -w chrome   # click the button or link that says it (--nth N if several do)
+cell arm find "Send" -w chrome        # where those words are (X Y); no words: all text of the window
 cell arm type "hello" --enter -w chrome   # type into a window (--paste for long text)
 cell arm key ctrl+l                   # keys: ctrl+a Delete, alt+Tab, F5, Return, --times 3
 cell arm scroll down 5 --at 600 400   # also: move X Y, drag X1 Y1 X2 Y2, click --right/--double/--hold ctrl
 cell arm windows                      # open windows; focus NAME, close NAME
-cell arm wait --still                 # until the screen stops changing; --window NAME, --gone NAME, or seconds
+cell arm wait --still -w chrome       # until that window stops changing; --window NAME, --gone NAME, or seconds
 ```
 
 How it works, in three steps:
@@ -408,13 +410,24 @@ How it works, in three steps:
 2. **Point.** Every `X Y` the agent passes is a pixel position in the last
    screenshot it took. The arm converts it to real screen pixels, so nobody
    does scaling math. `--real` takes real pixels instead.
-3. **Check.** `--look` on any action takes a fresh screenshot right after it.
+3. **Check.** `--look` on an action takes a fresh screenshot right after it.
    Small text: `cell arm look --window NAME` (one window, sharper) or
-   `--region X Y W H` (zoom into part of the last screenshot).
+   `--zoom X Y W H` (enlarge a box of the last screenshot).
+4. **Read.** `click --text` and `find` read the words on the screen, so the
+   agent can press "Allow" without guessing pixels, and read small print as
+   text. This part needs the `tesseract` program:
+   `sudo apt install tesseract-ocr` (more languages: `tesseract-ocr-lit`,
+   `-deu`, …). The window is enlarged and read three ways at once; one of them
+   keeps only dark ink, which is what makes a label inside a bordered button
+   readable. Without `-w NAME` it reads the active window, with `--screen`
+   every window. Everything else works without tesseract.
 
 Inside Claude Code every env gets an `/arm` skill (seeded from
 `~/.config/cell/seed/claude/skills/arm/`), so you can just say "open Chrome
-and press the blue button". Other runtimes: `cell arm -h` explains itself.
+and press the blue button". A newer cell brings a newer skill text: the seed
+and each env's copy are updated on the next `cell run`, unless you edited
+them (delete the "managed by cell" line to keep your own version). Other
+runtimes: `cell arm -h` explains itself.
 
 What keeps it safe to leave on:
 
@@ -429,8 +442,13 @@ What keeps it safe to leave on:
 - Every agent keeps its own "last screenshot", so two agents working at the
   same time never click by each other's pictures. They still share one
   pointer; the arm says so when another agent used it seconds ago.
-- `cell arm log` shows what was done. Typed text is never written to the log,
-  only its length. `--paste` gives the clipboard its old text back.
+- `-w NAME` on click, move, drag and scroll brings that window to the front
+  first and refuses if the spot shows a different window, so a popup that
+  covers it cannot take the click.
+- `cell arm log` shows what was done, with the window each action landed on.
+  Every click keeps a small picture of what was pressed (the last 200), so
+  you can see later what an agent agreed to. Typed text is never written to
+  the log, only its length. `--paste` gives the clipboard its old text back.
 - Screenshots live in `~/.cache/cell/arm/` (owner-only, the last 20), never
   in a project. Apps the arm starts do not inherit the agent's API keys.
 
@@ -484,6 +502,8 @@ enabled = true
 display = ""                 # "" = $DISPLAY; ":0" for agents started outside the desktop session
 max_edge = 1568              # screenshots: longest side ...
 max_pixels = 1150000         # ... and total pixels a model reads without resizing
+keep_clicks = 200            # pictures of what was clicked (0 = none)
+ocr_lang = ""                # "" = every installed tesseract language, or e.g. "eng+lit"
 ```
 
 ## API key priority
@@ -516,8 +536,9 @@ python3 -I -m unittest discover -s tests -v   # offline, in a temporary fake hom
 ```
 
 The arm's pointer and keyboard tests run on a private, invisible X server
-(Xvfb) and are skipped where `Xvfb` or `xterm` is missing. Your real desktop
-is never touched.
+(Xvfb) and are skipped where `Xvfb` or `xterm` is missing; the text-reading
+part of that test runs where `tesseract` is installed. Your real desktop is
+never touched.
 
 ## License
 

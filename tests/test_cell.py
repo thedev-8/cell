@@ -402,8 +402,11 @@ class FakeScreen:
     def size(self):
         return self.wh
 
-    def windows(self):
+    def windows(self, everything=False):
         return self.wins
+
+    def under(self, x, y):
+        return next((w for w in self.wins if w["x"] <= x < w["x"] + w["w"] and w["y"] <= y < w["y"] + w["h"]), None)
 
 
 def slow_scale(data, w, h, u, n):
@@ -445,6 +448,95 @@ class ArmTests(FakeHome):
             for v in (0, 128, 255):               # a flat colour stays exactly that colour
                 self.assertEqual(set(cell.arm_scale(bytes([v]) * (n * 4 * n * 3 * 4), n * 4, n * 3, u, n)[0]), {v})
         self.assertEqual(cell.arm_scale(b"abcd" * 6, 3, 2, 1, 1), (b"abcd" * 6, 3, 2))
+
+    def test_enlarging_puts_the_average_between_neighbours(self):
+        rnd = random.Random(3)
+        w, h = 5, 4
+        data = bytes(rnd.randrange(256) for _ in range(w * h * 4))
+        big, bw, bh = cell.arm_double(data, w, h)
+        self.assertEqual((bw, bh, len(big)), (10, 8, 10 * 8 * 4))
+
+        def px(x, y, ch):                         # the slow way: original pixel, or the mean of its two neighbours
+            x0, x1, y0, y1 = x // 2, min(w - 1, (x + 1) // 2), y // 2, min(h - 1, (y + 1) // 2)
+            top = (data[(y0 * w + x0) * 4 + ch] + data[(y0 * w + x1) * 4 + ch]) // 2
+            low = (data[(y1 * w + x0) * 4 + ch] + data[(y1 * w + x1) * 4 + ch]) // 2
+            return (top + low) // 2
+        for y in range(bh):
+            for x in range(bw):
+                for ch in range(3):
+                    self.assertEqual(big[(y * bw + x) * 4 + ch], px(x, y, ch), (x, y, ch))
+        self.assertEqual(set(cell.arm_double(bytes([200]) * 48, 4, 3)[0]), {200}, "a flat colour stays flat")
+
+    def test_text_on_screen_is_found_where_it_is(self):
+        def row(line, n, left, top, width, height, text, conf=96.0):
+            return f"5\t1\t1\t1\t{line}\t{n}\t{left}\t{top}\t{width}\t{height}\t{conf}\t{text}"
+        tsv = "\n".join(["level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+                         "4\t1\t1\t1\t1\t0\t0\t0\t900\t30\t-1\t",
+                         row(1, 1, 100, 40, 44, 20, "You"), row(1, 2, 150, 40, 40, 20, "can"),
+                         row(1, 3, 196, 40, 60, 20, "Allow"), row(1, 4, 262, 40, 30, 20, "or"),
+                         row(1, 5, 298, 40, 60, 20, "block."),
+                         row(2, 1, 100, 100, 60, 20, "Allow"), row(2, 2, 260, 100, 60, 20, "Block"),     # two buttons
+                         row(3, 1, 100, 160, 90, 20, "Allowed:"), row(3, 2, 196, 160, 40, 20, "yes"),
+                         row(4, 1, 100, 220, 50, 20, "~~", -1), row(5, 1, 100, 260, 20, 20, "|")])
+        segs = cell.arm_tsv_segments(tsv, zoom=2, ox=1000, oy=500)
+        self.assertEqual([s["text"] for s in segs], ["You can Allow or block.", "Allow", "Block", "Allowed: yes"],
+                         "far-apart words on one line are separate labels; junk and unsure rows are dropped")
+        hits = cell.arm_find_text(segs, "allow")
+        self.assertEqual([(d["rank"], d["x"], d["y"]) for d in hits],
+                         [(0, 1065, 555), (1, 1113, 525), (2, 1072, 585)],
+                         "the button first, then the word in a sentence, then part of a word; screen positions")
+        self.assertEqual([d["line"] for d in cell.arm_find_text(segs, "Can  ALLOW")], ["You can Allow or block."])
+        self.assertEqual(len(cell.arm_find_text(segs + segs, "Block")), 2, "seen by both reading passes: listed once")
+        self.assertEqual(cell.arm_find_text(segs, "nothing here"), [])
+        with self.assertRaises(cell.CellError):
+            cell.arm_find_text(segs, " .. ")
+        # the same button read twice: once as rubbish (its border confused the reader), once right and surer
+        junk = cell.arm_tsv_segments("head\n" + row(1, 1, 96, 96, 70, 28, "[or", 31.0) + "\n" + row(9, 1, 400, 400, 30, 20, "x"),
+                                     zoom=2, ox=1000, oy=500)
+        pieces = cell.arm_text_pieces(junk + segs)
+        self.assertEqual([s["text"] for s in pieces], ["You can Allow or block.", "Allow", "Block", "Allowed: yes"],
+                         "each place once, the surest reading, lone symbols left out, in reading order")
+
+    def test_pointer_actions_on_a_named_window_refuse_a_covered_spot(self):
+        ax = FakeScreen()
+        ax.wins = [{"id": 0x500001, "app": "Popup", "title": "Sign in", "x": 300, "y": 300, "w": 200, "h": 100},
+                   {"id": 0x500002, "app": "Google-chrome", "title": "Shop", "x": 0, "y": 0, "w": 1000, "h": 800}]
+        self.assertEqual(cell.arm_on_window(ax, "chrome", 50, 50)["id"], 0x500002)
+        with self.assertRaises(cell.CellError) as e:              # the popup covers that part of Chrome
+            cell.arm_on_window(ax, "chrome", 350, 350)
+        self.assertIn("Sign in", str(e.exception))
+        with self.assertRaises(cell.CellError) as e:
+            cell.arm_on_window(ax, "chrome", 2000, 1500)
+        self.assertIn("desktop background", str(e.exception))
+
+    def test_waiting_for_a_window_that_was_never_there_is_an_error(self):
+        ax = FakeScreen()
+        ax.wins = [{"id": 0x500002, "app": "Google-chrome", "title": "Shop"}]
+        args = Namespace(gone="chrmoe", window=None, still=False, screen=False, timeout=1, seconds=[])
+        with self.assertRaises(cell.CellError) as e:              # a typo must not read as "it closed"
+            cell.arm_wait(ax, args)
+        self.assertIn("nothing to wait for", str(e.exception))
+        self.assertIn("Google-chrome", str(e.exception), "the error lists what is open")
+
+    def test_the_skill_is_kept_up_to_date_unless_its_owner_edited_it(self):
+        seed = cell.write_arm_skill()
+        self.assertIn(cell.ARM_SKILL_MARK, seed.read_text())
+        env = self.tmp / "env" / "skills" / "arm"
+        env.mkdir(parents=True)
+        copy = env / "SKILL.md"
+        copy.write_text("an older text\n<!-- managed by cell -->\n")
+        cell.refresh_arm_skill(self.tmp / "env")
+        self.assertEqual(copy.read_text(), cell.ARM_SKILL, "a copy cell wrote is replaced by the newer text")
+        copy.write_text("my own rules for the arm\n")
+        cell.refresh_arm_skill(self.tmp / "env")
+        self.assertEqual(copy.read_text(), "my own rules for the arm\n", "an edited copy is left alone")
+        seed.write_text("old seed\n<!-- managed by cell -->\n")
+        cell.refresh_arm_skill()
+        self.assertEqual(seed.read_text(), cell.ARM_SKILL)
+        seed.unlink()
+        copy.write_text("older\n<!-- managed by cell -->\n")
+        cell.refresh_arm_skill(self.tmp / "env")
+        self.assertNotEqual(copy.read_text(), cell.ARM_SKILL, "no seed (arm never set up, or removed): nothing happens")
 
     def test_png_holds_the_pixels_and_the_pointer_mark(self):
         w, h = 40, 30
@@ -495,11 +587,11 @@ class ArmTests(FakeHome):
         parser = cell.build_parser()
         sort = cell.arm_argv
         self.assertEqual(sort(["arm", "type", "-hello", "--enter", "-w", "chrome"]),
-                         ["arm", "type", "--enter", "-w", "chrome", "--", "-hello"])
+                         ["arm", "type", "--enter", "--window=chrome", "--", "-hello"])
         self.assertEqual(sort(["arm", "type", "hi", "--enter", "there"]), ["arm", "type", "--enter", "--", "hi", "there"])
         self.assertEqual(sort(["arm", "key", "-"]), ["arm", "key", "--", "-"])
         self.assertEqual(sort(["arm", "key", "ctrl+l", "--times", "3", "Return"]),
-                         ["arm", "key", "--times", "3", "--", "ctrl+l", "Return"])
+                         ["arm", "key", "--times=3", "--", "ctrl+l", "Return"])
         self.assertEqual(sort(["arm", "type", "--delay=5", "a"]), ["arm", "type", "--delay=5", "--", "a"])
         with self.assertRaises(cell.CellError) as e:              # a mistyped option is never typed as text
             sort(["arm", "type", "-1 vote", "--windw", "chrome", "--enter"])
@@ -514,8 +606,17 @@ class ArmTests(FakeHome):
         self.assertEqual(sort(["arm", "open", "google-chrome", "--incognito"]),
                          ["arm", "open", "google-chrome", "--", "--incognito"])
         self.assertEqual(sort(["add", "x"]), ["add", "x"], "other commands are left alone")
-        args, unknown = parser.parse_known_args(["arm", "type", "--enter", "-w", "chrome"])
+        args, unknown = parser.parse_known_args(sort(["arm", "type", "x", "--enter", "-w", "chrome"])[:4])
         self.assertEqual((args.action, args.enter, args.window, unknown), ("type", True, "chrome", []))
+        # a value may start with a dash: it travels glued to its option
+        line = sort(["arm", "click", "--text", "-5%", "-w", "chrome", "--nth", "2"])
+        self.assertEqual(line, ["arm", "click", "--text=-5%", "--window=chrome", "--nth=2"])
+        args, unknown = parser.parse_known_args(line)
+        self.assertEqual((args.text, args.window, args.nth, unknown), ("-5%", "chrome", 2, []))
+        self.assertEqual(sort(["arm", "find", "Send", "now", "-w", "chrome"]),
+                         ["arm", "find", "--window=chrome", "--", "Send", "now"])
+        args, unknown = parser.parse_known_args(sort(["arm", "look", "--zoom", "10", "20", "300", "200"]))
+        self.assertEqual((args.region, unknown), (["10", "20", "300", "200"], []))
         args, unknown = parser.parse_known_args(sort(["arm", "scroll", "--at", "10", "20", "down", "5"]))
         self.assertEqual((args.direction, args.amount, args.at, unknown), ("down", ["5"], ["10", "20"], []))
 
@@ -677,6 +778,17 @@ class ArmDesktopTests(FakeHome):
         self.arm("type", "Hello, Arm! 123 @#$%^&*()_+{}|:<>?~", "--enter")
         self.arm("type", "ÀÉ ąčę Ž € 你好 Привет", "--enter")
         self.arm("type", "-dash first")
+        if shutil.which("tesseract"):                             # text reading, where the reader is installed
+            self.arm("type", " PressHere")
+            found = json.loads(self.arm("find", "PressHere", "--json").stdout)
+            self.assertEqual(len(found["found"]), 1, found)
+            x, y = found["found"][0]["screen"]
+            self.assertTrue(0 <= x < 600 and 0 <= y < 400, "inside the xterm, top left of the screen")
+            clicked = json.loads(self.arm("click", "--text", "PressHere", "--json").stdout)
+            self.assertTrue(abs(clicked["screen"][0] - x) <= 3 and abs(clicked["screen"][1] - y) <= 3)
+            r = self.arm("click", "--text", "NoSuchWordsAnywhere", ok=False)
+            self.assertIn("no text", r.stderr)
+            self.arm("key", "BackSpace", "--times", "10")
         self.arm("key", "Return", "ctrl+d")
         for _ in range(50):
             if self.typed.exists() and self.typed.read_text().count("\n") >= 3:
@@ -696,7 +808,15 @@ class ArmDesktopTests(FakeHome):
         self.assertIn("outside the last screenshot", r.stderr)
         r = self.arm("look", "-o", "/proc/nope/shot.png", ok=False)
         self.assertEqual((r.returncode, "Traceback" in r.stderr), (1, False), r.stderr)
-        self.assertEqual(json.loads(self.arm("click", "--double", "40", "40", "--json").stdout)["count"], 2)
+        clicked = json.loads(self.arm("click", "--double", "40", "40", "--json").stdout)
+        self.assertEqual(clicked["count"], 2)
+        picture = Path(clicked["picture"])                        # what was clicked is kept for the owner
+        self.assertEqual((struct.unpack(">II", picture.read_bytes()[16:24]), stat.S_IMODE(picture.stat().st_mode)),
+                         ((640, 400), 0o600))
+        self.assertIn(picture.name, self.arm("log").stdout)
+        if not shutil.which("tesseract"):
+            r = self.arm("click", "--text", "Allow", ok=False)
+            self.assertIn("sudo apt install tesseract-ocr", r.stderr, "says how to get text reading")
 
 
 if __name__ == "__main__":
