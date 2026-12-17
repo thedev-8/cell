@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 
 class CellError(Exception):
@@ -111,6 +111,25 @@ def templates_dir() -> Path:
 #   persona_file  file name written/linked in the env dir for the persona
 #   global_dir    the CLI's default home (for `cell clean --global`)
 #   install_unix / install_windows   installer one-liners
+# A CLI with no such variable can still be a runtime: env_var = "" means one
+# shared home for every project. cell then launches it, passes model and
+# permissions, and keeps an env dir only as its own marker. Fields for those:
+#   home          where the CLI keeps login, settings and conversations (shown by `cell show`)
+#   providers     the only providers the CLI can use
+#   default_provider   the provider `cell add` picks for it
+#   model_optional     true = a blueprint may leave the model to the CLI (/model inside it)
+#   resume_needs_id    true = the resume flag takes an ID only, there is no picker
+#   open_flag     flag for "start a session with this first message", when the
+#                 CLI does not take the message as a plain argument
+#   key_args      extra arguments when the blueprint signs in with an API key
+#   persona_in    "project" = persona_file is a path inside the project folder
+#                 ({name} = blueprint name), copied there under a name only cell uses
+#   persona_header     text above the persona (the front matter a rules file needs)
+#   persona_max_bytes  the CLI cuts rule files longer than this
+#   login_check   arguments that exit 0 when the CLI is signed in
+#   sessions_cmd  the CLI's own command that lists its conversations
+#   sessions_args its arguments for the whole list, which `cell sessions` reads
+#                 (rows that start with a conversation ID: ID … DATE TIME STATUS TITLE)
 DEFAULT_RUNTIMES = {
     "claude": {
         "binary": "claude",
@@ -141,6 +160,37 @@ DEFAULT_RUNTIMES = {
         "global_dir": ".kimi-code",
         "install_unix": "curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash",
         "install_windows": "irm https://code.kimi.ai/kimi-code/install.ps1 | iex",
+    },
+    # Google Antigravity CLI (agy 1.5). It has no variable that moves its home,
+    # and it keeps the Google login in the system keyring: one home, one login.
+    "antigravity": {
+        "binary": "agy",
+        "env_var": "",
+        "home": "~/.gemini",
+        "config": "none",
+        "model_mode": "flag",
+        "model_optional": True,
+        "providers": ["google"],
+        "default_provider": "google",
+        "prompt_flag": "-p",
+        "open_flag": "-i",
+        "resume_flag": "--resume",
+        "resume_needs_id": True,
+        "continue_flag": "--continue",
+        "model_flag": "--model",
+        "permission_flags": {"bypass": "--dangerously-skip-permissions", "accept-edits": "--mode=accept-edits",
+                             "plan": "--mode=plan", "auto": "--mode=auto"},
+        # a Gemini API key is only used when this setting is on (GEMINI_API_KEY alone does nothing)
+        "key_args": ["--settings", '{"modelProvider": "gemini"}'],
+        "persona_file": ".agents/rules/cell-{name}.md",
+        "persona_in": "project",
+        "persona_header": "---\ntrigger: always_on\n---\n",
+        "persona_max_bytes": 24000,
+        "login_check": ["login", "--status"],
+        "sessions_cmd": "agy conversations list",
+        "sessions_args": ["conversations", "list", "--sort", "age", "--limit", "0"],
+        "install_unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "install_windows": "irm https://antigravity.google/cli/install.ps1 | iex",
     },
 }
 
@@ -197,6 +247,12 @@ DEFAULT_PROVIDERS = {
         "default_model": "kimi-code/k3",
         "note": "Kimi Code subscription (login inside the kimi runtime)",
         "docs": "https://code.kimi.com/kimi-code/",
+    },
+    "google": {
+        "key_env": "GEMINI_API_KEY",
+        "login": True,
+        "note": "Google AI subscription (login inside the antigravity runtime) or a Gemini API key",
+        "docs": "https://antigravity.google/docs/install/",
     },
     "deepseek": {
         "key_env": "DEEPSEEK_API_KEY",
@@ -523,6 +579,59 @@ def instance_dir(cwd: Path, runtime: str, name: str) -> Path:
     return cwd / f".{runtime}-env-{name}"
 
 
+def shared_home(rt: dict) -> bool:
+    """A CLI with no variable that moves its home: every project shares it."""
+    return not rt.get("env_var")
+
+
+def native_runtimes(provider: str, runtimes: dict) -> list:
+    """Runtimes made for this provider (their `providers` list names it)."""
+    return sorted(n for n, rt in runtimes.items() if provider in (rt.get("providers") or []))
+
+
+def provider_mismatch(rt_name: str, rt: dict, provider: str) -> str:
+    """Why this runtime cannot use this provider ('' = it can)."""
+    allowed = list(rt.get("providers") or [])
+    if allowed and provider not in allowed:
+        return f"the {rt_name} runtime only works with provider {' or '.join(allowed)}, not '{provider}'"
+    return ""
+
+
+def fallback_runtime(provider: str, runtimes: dict) -> str:
+    """The runtime to suggest for a provider the claude runtime cannot reach."""
+    return (native_runtimes(provider, runtimes) or ["kimi"])[0]
+
+
+def bp_label(bp: dict) -> str:
+    """runtime/provider/model; no dangling slash when the model is left to the CLI."""
+    return "/".join(x for x in (bp.get("runtime", ""), bp.get("provider", ""), bp.get("model", "")) if x)
+
+
+PERSONA_MARK = "<!-- cell persona"
+
+
+def project_persona_file(cwd: Path, rt: dict, name: str):
+    """The persona copy cell keeps inside the project, for a runtime that reads
+    its rules from there. None when the persona lives in the env dir."""
+    if rt.get("persona_in") != "project" or not rt.get("persona_file"):
+        return None
+    return cwd / str(rt["persona_file"]).replace("{name}", name)
+
+
+def signed_in(rt: dict):
+    """Ask the CLI itself whether it is signed in: True or False, None when it
+    cannot tell (no such check, not installed, no answer in time)."""
+    check, binary = rt.get("login_check"), which(rt.get("binary", ""))
+    if not check or not binary:
+        return None
+    try:
+        r = subprocess.run([binary, *[str(a) for a in check]], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.returncode == 0
+
+
 def find_instances(cwd: Path, runtimes=None):
     """Every '.<runtime>-env-<name>' dir in the project. Known runtime names
     are matched first so a runtime called 'gemini-cli' is split correctly."""
@@ -652,6 +761,7 @@ def build_plan(cfg, name, cwd, api_key_flag=None):
         "hooks": bp.get("hooks", {}) or {},
         "settings_env": {},     # non-secret env written to settings.json (claude)
         "process_env": {},      # env exported only at launch (secrets live here)
+        "key_args": [],         # arguments a runtime needs before it uses an API key
         "drop_env": [],         # ambient vars removed from the child env
         "warnings": [],
         "fatal": "",            # set when this blueprint cannot work at all
@@ -687,10 +797,16 @@ def build_plan(cfg, name, cwd, api_key_flag=None):
             plan["fatal"] = (
                 f"provider '{provider}' has no Anthropic-compatible endpoint, so the claude "
                 f"runtime cannot use it. Give it a proxy URL: cell provider add {provider} "
-                f"--base-url http://… --force   (or: cell edit {name} --runtime kimi)")
+                f"--base-url http://… --force   (or: cell edit {name} --runtime {fallback_runtime(provider, runtimes)})")
             plan["warnings"].append(plan["fatal"])
+    mismatch = provider_mismatch(rt_name, rt, provider)
+    if mismatch:
+        plan["fatal"] = f"{mismatch}. Fix it: cell edit {name} --provider {rt['providers'][0]}"
+        plan["warnings"].append(plan["fatal"])
     if key and plan["key_env"]:
         plan["process_env"].setdefault(plan["key_env"], key)
+    if key and (api_key_flag or plan["auth"] != "login"):
+        plan["key_args"] = [str(a) for a in (rt.get("key_args") or [])]
     return plan
 
 
@@ -835,6 +951,9 @@ def write_persona(plan):
     """Template name -> file content; file path -> symlink (copy on
     platforms without symlinks) so one shared file stays the source of truth."""
     persona = plan["persona"]
+    target = project_persona_file(plan["env_dir"].parent, plan["rt"], plan["name"])
+    if target is not None:
+        return write_project_persona(plan, target)
     if not persona:
         return
     pf = plan["env_dir"] / (plan["rt"].get("persona_file") or "AGENTS.md")
@@ -858,6 +977,59 @@ def write_persona(plan):
         pf.unlink()
     if not pf.exists() or pf.read_text(encoding="utf-8") != text.rstrip("\n") + "\n":
         pf.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+
+
+def cell_wrote(path: Path) -> bool:
+    """True for a project persona file that carries cell's mark."""
+    try:
+        return path.is_file() and not path.is_symlink() and PERSONA_MARK in path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def remove_project_persona(target: Path, cwd: Path):
+    """Delete a persona copy, and the folders made for it when nothing else is in them."""
+    target.unlink()
+    d = target.parent
+    while d != cwd and cwd in d.parents:
+        try:
+            d.rmdir()                         # only an empty folder goes
+        except OSError:
+            break
+        d = d.parent
+
+
+def write_project_persona(plan, target: Path):
+    """A CLI that shares one home reads its rules from the project folder, so
+    the persona is copied there under a name only cell uses, and refreshed on
+    every run. A file cell did not write is never changed or removed."""
+    persona, rt = plan["persona"], plan["rt"]
+    present = target.exists() or target.is_symlink()
+    if not persona:
+        if cell_wrote(target):                # the blueprint no longer has a persona
+            remove_project_persona(target, plan["env_dir"].parent)
+        return
+    if present and not cell_wrote(target):
+        warn(f"{target} exists and was not written by cell, so the persona is not applied. "
+             f"Move that file away and run again.")
+        return
+    src = Path(persona).expanduser()
+    if src.is_file():
+        body = src.read_text(encoding="utf-8")
+    else:
+        body, _ = resolve_template(persona)
+        if body is None:
+            raise CellError(f"persona '{persona}' is neither a template ({', '.join(template_names())}) "
+                            f"nor an existing file")
+    text = (f"{rt.get('persona_header') or ''}{PERSONA_MARK} '{plan['name']}': a copy, refreshed on every "
+            f"'cell run'. Change the blueprint's persona, not this file. -->\n\n{body.strip()}\n")
+    cap = int(rt.get("persona_max_bytes") or 0)
+    size = len(text.encode("utf-8"))
+    if cap and size > cap:
+        warn(f"the persona is {size} bytes; {rt['binary']} cuts rule files at {cap} bytes, so its end is not read")
+    if not present or target.read_text(encoding="utf-8") != text:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
 
 
 def kimi_register_provider(plan):
@@ -909,6 +1081,7 @@ def write_instance(plan, cfg, cwd: Path):
     copied = copy_seed(plan)
     if plan["rt"].get("config") == "claude":
         refresh_arm_skill(env_dir)
+    git_exclude_persona(cwd, plan["rt"])
     write_persona(plan)
 
     if plan["rt"].get("config") == "claude":
@@ -926,6 +1099,21 @@ def write_instance(plan, cfg, cwd: Path):
     (env_dir / META_FILE).write_text(dumps_toml(meta), encoding="utf-8")
     git_exclude(cwd, env_dir)
     return fresh, copied
+
+
+def git_exclude_persona(cwd: Path, rt: dict):
+    """A persona copied into the project is personal: keep it out of git, in
+    any subfolder, before it is written."""
+    if rt.get("persona_in") != "project" or not rt.get("persona_file"):
+        return
+    repo = git_repo(cwd)
+    if not repo:
+        return
+    try:
+        _append_line(repo[1], "**/" + str(rt["persona_file"]).replace("{name}", "*").lstrip("/"),
+                     "# cell: persona copies (personal instructions)")
+    except OSError as e:
+        warn(f"could not update .git/info/exclude: {e}")
 
 
 # Claude Code plugins every claude env should have ([plugins] claude = [...]).
@@ -1009,12 +1197,49 @@ def cmd_plugins(args, cfg):
 # Sessions: what each runtime keeps in its env dir
 #   claude: projects/<cwd slug>/<uuid>.jsonl (titles: custom-title, ai-title)
 #   kimi:   sessions/<wd_…>/session_<uuid>/state.json (title, lastPrompt, cwd)
+#   cli:    nothing in the env dir: a shared-home CLI is asked for its own list
 # --------------------------------------------------------------------------
+
+_CLI_SESSION_ROW = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+.*?"
+                              r"(\d{4}-\d\d-\d\d \d\d:\d\d)\s+(\S+)(?:\s+(.*))?$")
+
+
+def cli_sessions(rt: dict):
+    """Conversations of a CLI that keeps them in its own home, read from its
+    own list command, newest first: [{id, mtime, title}]. None = no list to
+    read (not installed, the command failed, or rows cell does not recognise)."""
+    args, binary = rt.get("sessions_args"), which(rt.get("binary", ""))
+    if not args or not binary:
+        return None
+    try:
+        r = subprocess.run([binary, *[str(a) for a in args]], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    out = []
+    for n, line in enumerate(r.stdout.splitlines()):
+        m = _CLI_SESSION_ROW.match(line.strip())
+        if not m:
+            continue
+        try:
+            mtime = datetime.datetime.strptime(m.group(2), "%Y-%m-%d %H:%M").timestamp()
+        except ValueError:
+            continue
+        out.append({"id": m.group(1), "mtime": mtime, "order": n, "title": (m.group(4) or "").strip()})
+    if not out and re.search(r"(?m)^[0-9a-f]{8}\b", r.stdout):
+        return None                              # there are rows, in a shape this version does not know
+    out.sort(key=lambda s: (s["mtime"], s["order"]), reverse=True)
+    return out
+
 
 def _session_layout(inst, runtimes):
     rt = runtimes.get(inst["runtime"]) or {}
     if rt.get("config") == "claude":
         return "claude"
+    if rt.get("sessions_args"):
+        return "cli"
     if inst["runtime"] == "kimi" or rt.get("binary") == "kimi" or (inst["path"] / "sessions").is_dir():
         return "kimi"
     return None
@@ -1065,6 +1290,11 @@ def list_sessions(inst, runtimes, cwd: Path):
                         "here": _same_dir(data.get("cwd") or "", cwd), "layout": layout,
                         "title": data.get("title") or "", "last": data.get("lastPrompt") or "",
                         "cwd": data.get("cwd") or ""})
+    elif layout == "cli":                    # one list for every folder: the CLI does not say where each began
+        rows = cli_sessions(runtimes.get(inst["runtime"]) or {})
+        if rows is None:
+            return None
+        return [{**r, "path": None, "here": True, "layout": layout} for r in rows]
     else:
         return None
     out.sort(key=lambda s: s["mtime"], reverse=True)
@@ -1079,7 +1309,7 @@ _CLAUDE_TITLES = ((b'"type":"custom-title"', "customTitle", 3),
 def session_title(s) -> str:
     """Best one-line description: the user's own title, else the runtime's
     generated one, else the last / first prompt."""
-    if s["layout"] == "kimi":
+    if s["layout"] in ("kimi", "cli"):
         title, last = s.get("title", ""), s.get("last", "")
     else:
         title, last, first, rank = "", "", "", 0
@@ -1130,6 +1360,9 @@ def find_session_ids(inst, runtimes, prefix: str) -> list:
         return sorted({f.stem for f in p.glob(f"projects/*/{pat}*.jsonl")})
     if layout == "kimi":
         return sorted({d.name for d in p.glob(f"sessions/*/session_{pat}*") if d.is_dir()})
+    if layout == "cli":
+        return sorted(r["id"] for r in cli_sessions(runtimes.get(inst["runtime"]) or {}) or []
+                      if r["id"].startswith(prefix))
     return []
 
 
@@ -1165,6 +1398,7 @@ def launch_command(plan, prompt=None, resume=None, cont=False, model=None, extra
         cmd += [rt["model_flag"], model]
     if plan["permissions"] and rt.get("permission_flags", {}).get(plan["permissions"]):
         cmd.append(rt["permission_flags"][plan["permissions"]])
+    cmd += plan.get("key_args") or []
     if prompt and rt.get("prompt_flag"):
         cmd += [rt["prompt_flag"], prompt]
     if extra:
@@ -1172,9 +1406,23 @@ def launch_command(plan, prompt=None, resume=None, cont=False, model=None, extra
     env = dict(os.environ)
     for k in plan["drop_env"]:
         env.pop(k, None)
-    env[rt["env_var"]] = str(plan["env_dir"])
+    if rt.get("env_var"):                 # a shared-home runtime has nothing to point at the env dir
+        env[rt["env_var"]] = str(plan["env_dir"])
     env.update(plan["process_env"])
     return cmd, env
+
+
+def check_resume(plan, resume):
+    """`-r` with no ID means 'the runtime's picker'. A CLI that resumes by ID
+    only would stop on the bare flag, so say what works instead."""
+    rt = plan["rt"]
+    if resume is True and rt.get("resume_flag") and rt.get("resume_needs_id"):
+        ids = "   (ids: cell sessions)" if rt.get("sessions_args") else \
+            f"   (ids: {rt['sessions_cmd']})" if rt.get("sessions_cmd") else ""
+        raise CellError(f"{rt['binary']} resumes by conversation ID only, it has no picker to open.\n"
+                        f"  latest conversation:  {run_hint(plan['name'])} -c\n"
+                        f"  a given one:          {run_hint(plan['name'])} -r ID{ids}\n"
+                        f"  or start it ({run_hint(plan['name'])}) and type /resume")
 
 
 # --------------------------------------------------------------------------
@@ -1200,10 +1448,15 @@ def cmd_add(args, cfg):
                          for r, rt in sorted(runtimes.items()))
         rt_name = ask_choice(f"Runtime ({opts})", runtimes, "claude")
     if not rt_name:
-        # claude, unless the provider can only work in kimi (kimi, openai)
+        # claude, unless the provider has a runtime of its own (google -> antigravity)
+        # or can only work in kimi (kimi, openai)
         p0 = args.provider or "anthropic"
-        rt_name = "claude" if (p0 == "anthropic" or providers.get(p0, {}).get("base_url")
-                               or "kimi" not in runtimes) else "kimi"
+        native = native_runtimes(p0, runtimes)
+        if native:
+            rt_name = native[0]
+        else:
+            rt_name = "claude" if (p0 == "anthropic" or providers.get(p0, {}).get("base_url")
+                                   or "kimi" not in runtimes) else "kimi"
         note(f"runtime: {rt_name} (default; --runtime to choose)")
     if rt_name not in runtimes:
         raise CellError(f"unknown runtime '{rt_name}'.{suggest(rt_name, runtimes)} Known: {', '.join(sorted(runtimes))}. "
@@ -1211,27 +1464,45 @@ def cmd_add(args, cfg):
     rt = runtimes[rt_name]
 
     provider = args.provider
+    own = [p for p in (rt.get("providers") or []) if p in providers]
+    default_provider = rt.get("default_provider") if rt.get("default_provider") in providers else ""
+    if not provider and len(own) == 1:
+        provider = own[0]
+        note(f"provider: {provider} (the only one the {rt_name} runtime works with)")
     if not provider and guided:
-        provider = ask_choice(f"Provider ({', '.join(sorted(providers))})", providers,
-                              "kimi" if rt_name == "kimi" and "kimi" in providers else "anthropic")
-    provider = provider or "anthropic"
+        choices = own or providers
+        provider = ask_choice(f"Provider ({', '.join(sorted(choices))})", choices,
+                              default_provider or ("kimi" if rt_name == "kimi" and "kimi" in providers
+                                                   else "anthropic"))
+    provider = provider or default_provider or "anthropic"
     if provider not in providers:
         raise CellError(f"unknown provider '{provider}'.{suggest(provider, providers)} Known: {', '.join(sorted(providers))}. "
                         f"Add your own with: cell provider add {provider} --base-url URL --key-env VAR")
     prov = providers[provider]
     if rt.get("config") == "claude" and provider != "anthropic" and not prov.get("base_url"):
         raise CellError(f"provider '{provider}' has no Anthropic-compatible endpoint, so the "
-                        f"claude runtime cannot use it. Either use it with the kimi runtime, or "
+                        f"claude runtime cannot use it. Either use it with the "
+                        f"{fallback_runtime(provider, runtimes)} runtime (--runtime "
+                        f"{fallback_runtime(provider, runtimes)}), or "
                         f"give it a proxy: cell provider add {provider} --base-url http://… --force")
+    mismatch = provider_mismatch(rt_name, rt, provider)
+    if mismatch:
+        raise CellError(f"{mismatch}. Use: cell add {name} --runtime {rt_name} --provider {rt['providers'][0]}")
 
     model = args.model
+    own_model = bool(rt.get("model_optional"))      # the CLI can pick and remember a model itself
     if not model and guided:
-        model = ask("Model", prov.get("default_model", ""))
+        model = ask(f"Model (blank = the one you pick with /model inside {rt['binary']})" if own_model else "Model",
+                    prov.get("default_model", ""))
     if not model and prov.get("default_model"):
         model = prov["default_model"]
         note(f"model: {model} (provider default; --model to choose)")
-    if not model:
+    if not model and not own_model:
         raise CellError("--model is required")
+    model = model or ""
+    if not model and not guided:
+        note(f"model: none set, {rt['binary']} uses the one you pick with /model inside it "
+             f"(or: cell edit {name} --model M)")
 
     auth = "login" if args.login else ""
     if auth == "login" and not prov.get("login"):
@@ -1285,7 +1556,7 @@ def cmd_add(args, cfg):
     save_config(cfg)
     key, src = resolve_key(cfg, bp, providers)
     state = "login" if auth == "login" else (f"key from {src}" if key else "no key yet")
-    print(f"added blueprint '{name}': {rt_name} / {provider} / {model}  [{state}]")
+    print(f"added blueprint '{name}': {rt_name} / {provider} / {model or '(model: its own choice)'}  [{state}]")
     if not key and auth != "login" and not prov.get("login"):
         print(f"next: cell keys set {provider}   then, in a project folder:  {run_hint(name)}")
     else:
@@ -1308,7 +1579,7 @@ def describe_blueprint(name, bp, cfg):
     print(f"{name}")
     print(f"  runtime      {bp.get('runtime', '')}")
     print(f"  provider     {bp.get('provider', '')}")
-    print(f"  model        {bp.get('model', '')}")
+    print(f"  model        {bp.get('model') or '(the runtime picks: /model inside it)'}")
     print(f"  auth         {auth}")
     print(f"  persona      {bp.get('persona') or '-'}")
     print(f"  permissions  {bp.get('permissions') or '(runtime default)'}")
@@ -1337,7 +1608,7 @@ def cmd_edit(args, cfg):
             note(f"'{args.provider}' has no subscription login: auth reset to key "
                  f"(cell keys set {args.provider})")
     if args.model is not None:
-        if not args.model:
+        if not args.model and not (runtimes.get(bp.get("runtime")) or {}).get("model_optional"):
             raise CellError("model cannot be empty")
         bp["model"] = args.model
         changed.append("model")
@@ -1392,8 +1663,16 @@ def cmd_edit(args, cfg):
     rt, prov = runtimes.get(bp.get("runtime")) or {}, providers.get(bp.get("provider")) or {}
     if rt.get("config") == "claude" and bp.get("provider") != "anthropic" and not prov.get("base_url"):
         raise CellError(f"the claude runtime cannot use provider '{bp.get('provider')}' (no Anthropic-compatible "
-                        f"endpoint). Use --runtime kimi, or give it a proxy: "
+                        f"endpoint). Use --runtime {fallback_runtime(bp.get('provider', ''), runtimes)}, "
+                        f"or give it a proxy: "
                         f"cell provider add {bp.get('provider')} --base-url http://… --force")
+    mismatch = provider_mismatch(bp.get("runtime", ""), rt, bp.get("provider", ""))
+    if mismatch:
+        fix = (f"Add --provider {rt['providers'][0]} to this command." if "provider" not in changed else
+               f"Keep provider {rt['providers'][0]}, or change the runtime in the same command (--runtime R).")
+        raise CellError(f"{mismatch}. {fix}")
+    if "runtime" in changed and not bp.get("model") and rt and not rt.get("model_optional"):
+        raise CellError(f"the {bp.get('runtime')} runtime needs a model: add --model M to this command")
     save_config(cfg)
     print(f"updated '{args.name}': {', '.join(changed)}  (applies on next 'cell run')")
 
@@ -1414,8 +1693,8 @@ def cmd_list(args, cfg):
             state = "login (no key; runtime signs in)"
         else:
             state = "NO KEY"
-        print(f"  {name:<16} {bp.get('runtime',''):<8} {bp.get('provider','')}/{bp.get('model','')}"
-              f"  [{state}]")
+        target = "/".join(x for x in (bp.get("provider", ""), bp.get("model", "")) if x)
+        print(f"  {name:<16} {bp.get('runtime',''):<11} {target}  [{state}]")
 
 
 def cmd_remove(args, cfg):
@@ -1457,7 +1736,7 @@ def _pick_blueprint(args, cfg) -> str:
         print("which blueprint?   (• = has an env dir in this folder)")
         for n, b in enumerate(bps, 1):
             bp = cfg["blueprints"][b]
-            print(f"  {n} {'•' if b in here else ' '} {b:<14} {bp.get('runtime', '')}/{bp.get('provider', '')}/{bp.get('model', '')}")
+            print(f"  {n} {'•' if b in here else ' '} {b:<14} {bp_label(bp)}")
         pick = ask("number (Enter = cancel)")
         if pick.isdigit() and 1 <= int(pick) <= len(bps):
             return bps[int(pick) - 1]
@@ -1478,15 +1757,24 @@ def _print_plan(plan, cmd, env, fresh_note=True):
     if plan["permissions"]:
         print(f"permissions  {plan['permissions']}")
     if plan["persona"]:
-        print(f"persona      {plan['persona']}")
-    print(f"env dir      {env_dir}{'' if env_dir.exists() else '  (will be created)'}")
+        copy = project_persona_file(env_dir.parent, rt, plan["name"])
+        print(f"persona      {plan['persona']}" + (f"  -> copied to {copy}" if copy else ""))
+    if shared_home(rt):
+        print(f"env dir      {env_dir}  ({'' if env_dir.exists() else 'will be created; '}cell's marker only)")
+        print(f"home         {rt.get('home') or 'its own default'}  (shared by every project: {rt['binary']} "
+              f"cannot be given a private one)")
+    else:
+        print(f"env dir      {env_dir}{'' if env_dir.exists() else '  (will be created)'}")
     print(f"auth         {'login (runtime signs in itself)' if plan['auth'] == 'login' else (mask(plan['key']) + '  from ' + str(plan['key_src']) if plan['key'] else 'NO KEY')}")
     if plan["settings_env"]:
         print("settings.json env:")
         for k, v in plan["settings_env"].items():
             print(f"    {k}={v}")
     print("process env:")
-    print(f"    {rt['env_var']}={env_dir}")
+    if rt.get("env_var"):
+        print(f"    {rt['env_var']}={env_dir}")
+    elif not plan["process_env"]:
+        print("    (nothing added)")
     for k, v in plan["process_env"].items():
         print(f"    {k}={mask(v)}")
     for k in plan["drop_env"]:
@@ -1501,6 +1789,7 @@ def cmd_show(args, cfg):
     """Dry-run: print exactly what would happen, secrets masked."""
     name = _pick_blueprint(args, cfg)
     plan = build_plan(cfg, name, Path.cwd(), api_key_flag=args.api_key)
+    check_resume(plan, args.resume)
     resume = resolve_session(plan, cfg, args.resume)
     cmd, env = launch_command(plan, args.prompt, resume, args.cont, args.model, args.extra)
     _print_plan(plan, cmd, env)
@@ -1530,8 +1819,9 @@ def cmd_run(args, cfg):
         print(f"you said: {spoken}")
         if prompt:
             prompt = f"{prompt}\n\n{spoken}"
-        else:
-            extra.insert(0, spoken)           # positional prompt: the session opens with it
+        else:                                 # the session opens with it
+            opener = plan["rt"].get("open_flag")
+            extra[:0] = [opener, spoken] if opener else [spoken]
     if prompt and not plan["rt"].get("prompt_flag"):
         note(f"runtime '{plan['runtime']}' has no prompt flag configured; passing the prompt as a plain argument")
         extra.append(prompt)
@@ -1540,6 +1830,7 @@ def cmd_run(args, cfg):
         note(f"runtime '{plan['runtime']}' has no resume flag configured; ignoring --resume")
     if args.cont and not plan["rt"].get("continue_flag"):
         note(f"runtime '{plan['runtime']}' has no continue flag configured; ignoring --continue")
+    check_resume(plan, args.resume)
     resume = resolve_session(plan, cfg, args.resume)
     fresh, copied = write_instance(plan, cfg, cwd)
     ensure_plugins(plan, cfg)
@@ -1548,7 +1839,10 @@ def cmd_run(args, cfg):
         warn(w)
     if fresh:
         print(f"created {plan['env_dir']}" + (f" (+{len(copied)} seed files)" if copied else ""))
-        if plan["auth"] == "login":
+        if plan["auth"] == "login" and shared_home(plan["rt"]):
+            if signed_in(plan["rt"]) is False:
+                note(f"{binary} will ask you to sign in: once, for every project (it keeps the login itself)")
+        elif plan["auth"] == "login":
             note(f"first launch: {binary} will ask you to log in; that login stays private to this env dir")
     else:
         print(f"→ {plan['env_dir']}")
@@ -2002,8 +2296,10 @@ def cmd_provider(args, cfg):
                 key = "login"
             else:
                 key = "no key"
+            native = native_runtimes(name, get_runtimes(cfg))
             ep = re.sub(r"^https?://", "", p.get("base_url") or "") or \
-                ("first-party" if name == "anthropic" else "- (kimi runtime / proxy)")
+                ("first-party" if name == "anthropic" else
+                 f"- ({native[0]} runtime)" if native else "- (kimi runtime / proxy)")
             custom = " *" if name in cfg["providers"] else ""
             rows.append((name + custom, key, ep, ", ".join(sorted(used.get(name, [])))))
         w = [max(len(r[i]) for r in rows + [("provider", "key", "claude endpoint", "")]) for i in range(3)]
@@ -2088,16 +2384,24 @@ def cmd_runtime(args, cfg):
             path = which(rt.get("binary", ""))
             state = f"installed ({path})" if path else "missing"
             custom = " (custom)" if name in cfg["runtimes"] and name not in DEFAULT_RUNTIMES else ""
-            print(f"  {name:<10} {rt.get('binary','?'):<10} env: {rt.get('env_var','?'):<20} {state}{custom}")
+            print(f"  {name:<12} {rt.get('binary','?'):<10} env: {rt.get('env_var') or '(shared home)':<20} {state}{custom}")
     elif args.action == "add":
         if not args.name or not valid_name(args.name):
             raise CellError("runtime name required (lowercase letters, digits, '-' or '_')")
         if args.name in runtimes and not args.force:
             raise CellError(f"runtime '{args.name}' already exists (use --force to override fields)")
         entry = dict(cfg["runtimes"].get(args.name, {}))
-        if args.name not in DEFAULT_RUNTIMES and not (args.binary and args.env_var) \
-                and not (entry.get("binary") and entry.get("env_var")):
-            raise CellError("runtime add needs --binary and --env-var (the env var that relocates its config dir)")
+        shared = bool(getattr(args, "shared_home", False))
+        if args.env_var and shared:
+            raise CellError("use --env-var or --shared-home, not both")
+        has_binary = bool(args.binary or entry.get("binary"))
+        has_home = bool(args.env_var or shared or "env_var" in entry)
+        if args.name not in DEFAULT_RUNTIMES and not (has_binary and has_home):
+            raise CellError("runtime add needs --binary and --env-var (the env var that relocates its config dir).\n"
+                            "  A CLI with no such variable: --binary NAME --shared-home   "
+                            "(cell launches it; all projects share its one home)")
+        if shared:
+            entry["env_var"] = ""
         for field in ("binary", "env_var", "prompt_flag", "resume_flag", "continue_flag",
                       "model_flag", "persona_file", "global_dir", "install_unix", "install_windows"):
             v = getattr(args, field, None)
@@ -2240,9 +2544,15 @@ def cmd_sessions(args, cfg):
             raise CellError(f"no env dir for '{args.name}' in this folder.{suggest(args.name, names)} "
                             f"Here: {', '.join(names) or 'none'}")
     width = shutil.get_terminal_size((100, 24)).columns
-    rows, here_rows, hidden = [], [], 0
+    rows, here_rows, hidden, elsewhere = [], [], 0, 0
     for inst in instances:
         sessions = list_sessions(inst, runtimes, cwd)
+        own_list = (runtimes.get(inst["runtime"]) or {}).get("sessions_cmd")
+        if sessions is None and own_list:        # its own list could not be read: say where it is
+            elsewhere += 1
+            print(f"{inst['name']} ({inst['runtime']}): keeps its conversations itself. List them: {own_list}\n"
+                  f"        latest: {run_hint(inst['name'])} -c      one of them: {run_hint(inst['name'])} -r ID")
+            continue
         if sessions is None:                     # custom runtime: show its newest log files
             files = sorted(inst["path"].rglob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
             if files:
@@ -2256,7 +2566,8 @@ def cmd_sessions(args, cfg):
             sessions = [s for s in sessions if s["here"]]
         if not sessions:
             continue
-        print(f"{inst['name']} ({inst['runtime']})")
+        print(f"{inst['name']} ({inst['runtime']})"
+              + ("   one list for every folder" if sessions[0]["layout"] == "cli" else ""))
         for s in sessions[:args.limit]:
             rows.append((inst["name"], s["id"]))
             if s["here"]:
@@ -2271,8 +2582,9 @@ def cmd_sessions(args, cfg):
     if hidden and not args.all:
         print(f"({hidden} more started in other folders: cell sessions --all)")
     if not rows:
-        print("no sessions in this folder yet" if instances else
-              "no env dirs in this folder yet: start one with  cell run NAME")
+        if not elsewhere:
+            print("no sessions in this folder yet" if instances else
+                  "no env dirs in this folder yet: start one with  cell run NAME")
         return
     name, sid = (here_rows or rows)[0]
     print(f"\nopen one:  cell {name} -r {short_id(sid)}      latest:  cell {name} -c")
@@ -2736,13 +3048,24 @@ def cmd_clean(args, cfg):
     if not instances:
         print("nothing to clean: no env dirs in this folder")
         return
+    runtimes = get_runtimes(cfg)
+    copies = [f for f in (project_persona_file(cwd, runtimes.get(i["runtime"]) or {}, i["name"]) for i in instances)
+              if f is not None and cell_wrote(f)]
     for inst in instances:
         print(f"  {inst['path']}")
+    for f in copies:
+        print(f"  {f}  (persona copy)")
+    kept = sorted({rt.get("home") for rt in (runtimes.get(i["runtime"]) or {} for i in instances)
+                   if shared_home(rt) and rt.get("home")})
+    if kept:
+        print(f"  not touched: {', '.join(kept)} (login and conversations of a shared-home runtime)")
     if not confirm("Delete these env dirs? Their sessions and logins are lost.", args.yes):
         print("nothing deleted")
         return 1
     for inst in instances:
         shutil.rmtree(inst["path"])
+    for f in copies:
+        remove_project_persona(f, cwd)
     print("cleaned")
 
 
@@ -2768,14 +3091,15 @@ def cmd_status(args, cfg):
           f"custom providers {len(cfg.get('providers', {}))}   hooks {len(cfg.get('hooks', {}))}")
     runtimes = get_runtimes(cfg)
     for name, rt in sorted(runtimes.items()):
-        print(f"runtime     {name:<10} {'installed' if which(rt.get('binary', '')) else 'missing'}")
+        print(f"runtime     {name:<12} {'installed' if which(rt.get('binary', '')) else 'missing'}")
     insts = find_instances(Path.cwd(), runtimes)
     if insts:
         print("here:")
         for i in insts:
             meta = read_meta(i["path"])
             tag = "" if i["name"] in cfg["blueprints"] else "  (no blueprint)"
-            print(f"  {i['path'].name:<28} {meta.get('provider','?')}/{meta.get('model','?')}{tag}")
+            what = "/".join(x for x in (meta.get("provider", "?"), meta.get("model", "?")) if x)
+            print(f"  {i['path'].name:<28} {what}{tag}")
 
 
 def cmd_doctor(args, cfg):
@@ -2841,6 +3165,7 @@ def cmd_doctor(args, cfg):
     print("blueprints")
     if not cfg["blueprints"]:
         print("  (none — cell add <name>)")
+    logins: dict = {}                     # one sign-in check per runtime, not per blueprint
     for name, bp in sorted(cfg["blueprints"].items()):
         rt, prov = runtimes.get(bp.get("runtime")), providers.get(bp.get("provider"))
         if not rt:
@@ -2852,8 +3177,21 @@ def cmd_doctor(args, cfg):
         if rt.get("config") == "claude" and bp.get("provider") != "anthropic" and not prov.get("base_url"):
             bad(f"{name}: provider '{bp.get('provider')}' has no Anthropic-compatible endpoint for the claude runtime")
             continue
+        mismatch = provider_mismatch(bp.get("runtime", ""), rt, bp.get("provider", ""))
+        if mismatch:
+            bad(f"{name}: {mismatch} (cell edit {name} --provider {rt['providers'][0]})")
+            continue
         key, src = resolve_key(cfg, bp, providers)
-        if bp.get("auth") == "login":
+        if bp.get("auth") == "login" and rt.get("login_check") and which(rt.get("binary", "")):
+            rt_name = bp.get("runtime", "")
+            if rt_name not in logins:
+                logins[rt_name] = signed_in(rt)
+            if logins[rt_name] is False:
+                print(f"  ! {name}: login (subscription), not signed in yet: run '{rt['binary']} login' "
+                      f"or just start it ({run_hint(name)})")
+            else:
+                print(f"  ✓ {name}: login (subscription)" + (", signed in" if logins[rt_name] else ""))
+        elif bp.get("auth") == "login":
             print(f"  ✓ {name}: login (subscription)")
         elif key:
             print(f"  ✓ {name}: key from {src}")
@@ -3069,12 +3407,13 @@ def cmd_init(args, cfg):
     print(f"personas: {templates_dir()}   drop <name>.md files here")
     runtimes = get_runtimes(cfg)
     for name, rt in sorted(runtimes.items()):
-        print(f"runtime {name:<8} {'installed' if which(rt.get('binary','')) else 'missing (cell runtime install ' + name + ')'}")
+        print(f"runtime {name:<11} {'installed' if which(rt.get('binary','')) else 'missing (cell runtime install ' + name + ')'}")
     if _helo_config_path().exists() and not cfg["blueprints"]:
         print(f"\nhelo config found at {_helo_config_path()} — import it with: cell import")
     print("\nnext:")
     print("  cell add max --runtime claude --provider anthropic --model opus --login")
     print("  cell add glm --runtime claude --provider zai --model glm-5.3   (then: cell keys set zai)")
+    print("  cell add agy --runtime antigravity --login                     (Google Antigravity CLI)")
     print("  cd <project> && cell max          (same as: cell run max)")
     print("  cell voice setup                     (optional: speak prompts, transcribe voice notes)")
     print("or just type 'cell' for the menu")
@@ -6736,7 +7075,7 @@ def interactive(cfg):
             print("  (no blueprints yet — press a)")
         for i, (name, bp) in enumerate(bps, 1):
             mark = "•" if name in here else " "
-            print(f"  {i} {mark} {name:<14} {bp.get('runtime','')}/{bp.get('provider','')}/{bp.get('model','')}")
+            print(f"  {i} {mark} {name:<14} {bp_label(bp)}")
         print("\n  <n> run    r resume    c continue    l sessions here    f find in past sessions    s show")
         print("  a add    e edit    d delete    p providers    k keys    o doctor    q quit")
         print("  (r, c, s, e, d take a number too: r2 = resume blueprint 2)")
@@ -6812,7 +7151,7 @@ def interactive(cfg):
 # --------------------------------------------------------------------------
 
 HELP_DESCRIPTION = """\
-cell — isolated environments for AI agent CLIs (claude, kimi, any other).
+cell — isolated environments for AI agent CLIs (claude, kimi, antigravity, any other).
 A blueprint is an agent identity: runtime + provider + model + persona.
 'cell run NAME' starts it in the current folder with its own private config
 dir (.<runtime>-env-NAME/): own login, sessions and settings.
@@ -6847,14 +7186,16 @@ def build_parser():
 
     sp = sub.add_parser("add", help="create a blueprint (an agent identity)")
     sp.add_argument("name")
-    sp.add_argument("--runtime", help="claude, kimi, or one added with 'cell runtime add'")
+    sp.add_argument("--runtime", help="claude, kimi, antigravity, or one added with 'cell runtime add'")
     sp.add_argument("--provider", help="LLM subscription: see 'cell provider list'")
-    sp.add_argument("--model", help="model id or alias, e.g. opus, glm-5.3, kimi-code/k3")
+    sp.add_argument("--model", help="model id or alias, e.g. opus, glm-5.3, kimi-code/k3 "
+                                    "(antigravity: optional, it remembers your /model choice)")
     sp.add_argument("--api-key", help="key stored in the blueprint (prefer 'cell keys set' or --api-key-env)")
     sp.add_argument("--api-key-env", metavar="VAR", help="read the key from this env var at launch (never stored)")
     sp.add_argument("--login", action="store_true", help="no key: the runtime signs in with your subscription")
     sp.add_argument("--persona", help="template name (cell templates list) or a file path")
-    sp.add_argument("--permissions", choices=PERMISSION_NAMES, help="bypass = never ask (claude: bypassPermissions, kimi: --auto)")
+    sp.add_argument("--permissions", choices=PERMISSION_NAMES, help="bypass = never ask (claude: bypassPermissions, kimi: --auto, "
+                                                                   "antigravity: --dangerously-skip-permissions)")
     sp.add_argument("--force", action="store_true", help="replace an existing blueprint")
 
     sp = sub.add_parser("edit", help="change blueprint fields ('' clears a field)")
@@ -6943,6 +7284,8 @@ def build_parser():
     sp.add_argument("name", nargs="?")
     sp.add_argument("--binary")
     sp.add_argument("--env-var", help="env var that relocates the CLI's config dir")
+    sp.add_argument("--shared-home", action="store_true",
+                    help="the CLI has no such variable: cell only launches it, every project shares its home")
     sp.add_argument("--prompt-flag")
     sp.add_argument("--resume-flag")
     sp.add_argument("--continue-flag")

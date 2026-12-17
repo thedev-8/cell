@@ -1,4 +1,4 @@
-"""Offline tests for cell: history/undo, learn, session search, the desktop arm.
+"""Offline tests for cell: history/undo, learn, session search, the desktop arm, shared-home runtimes.
 
 Run:  python3 -I -m unittest discover -s tests -v
 Everything happens in a temporary fake home: no real config, sessions or network.
@@ -886,6 +886,234 @@ class ArmDesktopTests(FakeHome):
         if not shutil.which("tesseract"):
             r = self.arm("click", "--text", "Allow", ok=False)
             self.assertIn("sudo apt install tesseract-ocr", r.stderr, "says how to get text reading")
+
+
+FAKE_AGY = r"""#!/bin/sh
+# stands in for the Antigravity CLI: answers the sign-in check and lists conversations
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+    [ -f "$HOME/agy-signed-in" ] && exit 0
+    exit 1
+fi
+if [ "$1" = "conversations" ] && [ "$2" = "list" ]; then
+    [ -f "$HOME/agy-list" ] || exit 1
+    cat "$HOME/agy-list"
+fi
+exit 0
+"""
+
+AGY_LIST = """Saved conversations: 3 (total 2.1 MB)
+
+ID                                    SIZE      MODIFIED          STATUS  TITLE
+203a6490-83d3-4018-9840-fe67e187fbc6  448.0 KB  2026-12-01 11:10  idle    Fix the login page
+a2730a51-a3eb-493c-a2ec-c9efe5733abe  1.2 MB    2026-12-02 09:00  idle
+f485d273-7751-48fd-ab65-ba22f2d1c745  448.0 KB  2026-12-03 18:45  idle    Write the tests for it
+
+Showing 3 of 3 conversations.
+"""
+
+
+class SharedHomeRuntimeTests(FakeHome):
+    """A CLI that cannot be given a private home (antigravity: agy) is still a runtime."""
+
+    def setUp(self):
+        super().setUp()
+        agy = self.tmp / "bin" / "agy"
+        agy.write_text(FAKE_AGY)
+        agy.chmod(0o755)
+        self.saved["GEMINI_API_KEY"] = os.environ.pop("GEMINI_API_KEY", None)
+        self.proj = self.home / "work" / "proj"
+        self.proj.mkdir(parents=True)
+        os.chdir(self.proj)
+
+    def add(self, name="agy", **over):
+        fields = dict(name=name, runtime="antigravity", provider=None, model=None, api_key=None, api_key_env=None,
+                      login=True, persona=None, permissions=None, force=False)
+        fields.update(over)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            cell.cmd_add(Namespace(**fields), self.cfg)
+        return self.cfg["blueprints"][name]
+
+    def run_instance(self, name="agy"):
+        plan = cell.build_plan(self.cfg, name, self.proj)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cell.write_instance(plan, self.cfg, self.proj)
+        return plan, err.getvalue()
+
+    def test_agy_gets_its_own_flags_and_no_home_variable(self):
+        bp = self.add(permissions="plan")
+        self.assertEqual((bp["provider"], bp["model"], bp["auth"]), ("google", "", "login"),
+                         "google is picked for it and the model is left to agy")
+        plan = cell.build_plan(self.cfg, "agy", self.proj)
+        cmd, env = cell.launch_command(plan, prompt="hi", cont=True)
+        self.assertEqual(cmd, ["agy", "--continue", "--mode=plan", "-p", "hi"])
+        self.assertNotIn("", env, "no variable is invented for a home that cannot move")
+        self.assertNotIn("GEMINI_API_KEY", env)
+        cmd, _ = cell.launch_command(plan, resume="3f2a9c1e", model="some-model")
+        self.assertEqual(cmd, ["agy", "--resume", "3f2a9c1e", "--model", "some-model", "--mode=plan"])
+        with self.assertRaises(cell.CellError) as bare:      # agy has no picker: -r alone would stop it
+            cell.check_resume(plan, True)
+        self.assertIn("cell agy -c", str(bare.exception))
+        cell.check_resume(plan, "3f2a9c1e")
+        cell.check_resume(plan, None)
+        self.cfg["blueprints"]["agy"]["permissions"] = "bypass"
+        cmd, _ = cell.launch_command(cell.build_plan(self.cfg, "agy", self.proj))
+        self.assertEqual(cmd, ["agy", "--dangerously-skip-permissions"])
+
+    def test_an_api_key_needs_the_setting_that_makes_agy_use_it(self):
+        self.add()
+        plan = cell.build_plan(self.cfg, "agy", self.proj)
+        self.assertEqual(plan["key_args"], [], "a subscription login passes nothing extra")
+        plan = cell.build_plan(self.cfg, "agy", self.proj, api_key_flag="not-a-real-key")
+        cmd, env = cell.launch_command(plan, prompt="hi")
+        self.assertEqual(cmd, ["agy", "--settings", '{"modelProvider": "gemini"}', "-p", "hi"])
+        self.assertEqual(env["GEMINI_API_KEY"], "not-a-real-key")
+        self.add("agk", login=False, api_key="not-a-real-key")
+        cmd, env = cell.launch_command(cell.build_plan(self.cfg, "agk", self.proj))
+        self.assertEqual((cmd[1], env["GEMINI_API_KEY"]), ("--settings", "not-a-real-key"))
+
+    def test_runtime_and_provider_have_to_fit(self):
+        with self.assertRaises(cell.CellError) as wrong:
+            self.add(provider="anthropic")
+        self.assertIn("only works with provider google", str(wrong.exception))
+        with self.assertRaises(cell.CellError) as wrong:
+            self.add("g", runtime="claude", provider="google", model="x")
+        self.assertIn("antigravity", str(wrong.exception), "names the runtime that does work")
+        self.add("g", runtime=None, provider="google")
+        self.assertEqual(self.cfg["blueprints"]["g"]["runtime"], "antigravity", "google alone means antigravity")
+        edit = dict(name="g", runtime=None, provider=None, model=None, api_key=None, api_key_env=None, login=False,
+                    persona=None, permissions=None, no_hooks=None, hooks=None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(cell.CellError):
+                cell.cmd_edit(Namespace(**{**edit, "provider": "zai"}), cell.load_config())
+            with self.assertRaises(cell.CellError) as needs:      # claude cannot run without a model
+                cell.cmd_edit(Namespace(**{**edit, "runtime": "claude", "provider": "anthropic"}), cell.load_config())
+            self.assertIn("--model", str(needs.exception))
+            with self.assertRaises(cell.CellError):
+                cell.cmd_edit(Namespace(**{**edit, "name": "max", "model": ""}), cell.load_config())
+        self.cfg["blueprints"]["g"]["provider"] = "zai"       # a hand-edited config is caught at launch too
+        self.assertIn("only works with provider google", cell.build_plan(self.cfg, "g", self.proj)["fatal"])
+
+    def test_persona_is_copied_into_the_project_and_stays_out_of_git(self):
+        subprocess.run(["git", "init", "-q", str(self.proj)], check=True)
+        sub = self.proj / "pkg"
+        sub.mkdir()
+        self.add(persona=str(self.persona))
+        plan, _ = self.run_instance()
+        copy = self.proj / ".agents" / "rules" / "cell-agy.md"
+        text = copy.read_text()
+        self.assertTrue(text.startswith("---\ntrigger: always_on\n---\n" + cell.PERSONA_MARK), text)
+        self.assertTrue(text.endswith("# Persona\n\nBe brief.\n"))
+        self.assertFalse(copy.is_symlink())
+        self.assertTrue((self.proj / ".antigravity-env-agy" / ".cell.toml").is_file())
+        (sub / ".agents" / "rules").mkdir(parents=True)
+        (sub / ".agents" / "rules" / "cell-agy.md").write_text("x")
+        r = subprocess.run(["git", "-C", str(self.proj), "status", "--short", "--untracked-files=all"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.stdout, "", "the copy and the env dir are ignored, in subfolders too")
+        (sub / ".agents" / "rules" / "cell-agy.md").unlink()
+        self.persona.write_text("# Persona\n\nBe very brief.\n")     # the source changed: next run refreshes the copy
+        self.run_instance()
+        self.assertIn("Be very brief.", copy.read_text())
+        self.cfg["blueprints"]["agy"]["persona"] = ""                 # persona removed: the copy and its folders go
+        self.run_instance()
+        self.assertFalse((self.proj / ".agents").exists())
+
+    def test_a_rules_file_of_the_users_own_is_never_touched(self):
+        mine = self.proj / ".agents" / "rules" / "cell-agy.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("my own rule\n")
+        (mine.parent / "team.md").write_text("team rule\n")
+        self.add(persona=str(self.persona))
+        _, said = self.run_instance()
+        self.assertIn("not written by cell", said)
+        self.assertEqual(mine.read_text(), "my own rule\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_clean(Namespace(global_runtime=None, name="agy", yes=True), self.cfg)
+        self.assertEqual(mine.read_text(), "my own rule\n", "clean removes only what cell wrote")
+        self.assertFalse((self.proj / ".antigravity-env-agy").exists())
+        self.assertIn("not touched: ~/.gemini", out.getvalue())
+        mine.unlink()
+        self.run_instance()
+        self.assertIn(cell.PERSONA_MARK, mine.read_text())
+        with contextlib.redirect_stdout(io.StringIO()):
+            cell.cmd_clean(Namespace(global_runtime=None, name="agy", yes=True), self.cfg)
+        self.assertFalse(mine.exists())
+        self.assertEqual((mine.parent / "team.md").read_text(), "team rule\n", "other rules and their folder stay")
+        with self.assertRaises(cell.CellError):                       # its home holds the login: never offered
+            cell.cmd_clean(Namespace(global_runtime="antigravity", name=None, yes=True), self.cfg)
+
+    def test_a_long_persona_gets_a_warning(self):
+        self.persona.write_text("x" * 25000)
+        self.add(persona=str(self.persona))
+        _, said = self.run_instance()
+        self.assertIn("cuts rule files at 24000 bytes", said)
+
+    def test_sign_in_state_comes_from_the_cli_itself(self):
+        rt = cell.get_runtimes(self.cfg)["antigravity"]
+        self.assertIs(cell.signed_in(rt), False)
+        (self.home / "agy-signed-in").write_text("")
+        self.assertIs(cell.signed_in(rt), True)
+        self.assertIsNone(cell.signed_in(cell.get_runtimes(self.cfg)["claude"]), "no check known: no claim")
+        self.add()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_doctor(None, self.cfg)
+        self.assertIn("agy: login (subscription), signed in", out.getvalue())
+        (self.home / "agy-signed-in").unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_doctor(None, self.cfg)
+        self.assertIn("not signed in yet: run 'agy login'", out.getvalue())
+
+    def test_any_cli_without_a_home_variable_can_be_added(self):
+        add = dict(action="add", name="tool", binary="agy", env_var=None, shared_home=True, prompt_flag="-p",
+                   resume_flag=None, continue_flag=None, model_flag="--model", model_mode=None, config=None,
+                   persona_file=None, global_dir=None, install_unix=None, install_windows=None, force=False, yes=False)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(cell.CellError):
+                cell.cmd_runtime(Namespace(**{**add, "shared_home": False}), self.cfg)
+            with self.assertRaises(cell.CellError):
+                cell.cmd_runtime(Namespace(**{**add, "env_var": "TOOL_HOME"}), self.cfg)
+            cell.cmd_runtime(Namespace(**add), self.cfg)
+        cfg = cell.load_config()
+        self.assertEqual(cfg["runtimes"]["tool"]["env_var"], "")
+        cfg["blueprints"]["t"] = {"runtime": "tool", "provider": "openai", "model": "m", "api_key": "not-a-real-key"}
+        plan = cell.build_plan(cfg, "t", self.proj)
+        cmd, env = cell.launch_command(plan, prompt="hi")
+        self.assertEqual((cmd, env["OPENAI_API_KEY"]), (["agy", "--model", "m", "-p", "hi"], "not-a-real-key"))
+        self.assertNotIn("", env)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_runtime(Namespace(action="list", name=None), cfg)
+        self.assertIn("(shared home)", out.getvalue())
+
+    def sessions(self) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_sessions(Namespace(name=None, limit=10, all=False), self.cfg)
+        return out.getvalue()
+
+    def test_sessions_come_from_the_clis_own_list(self):
+        self.add()
+        plan, _ = self.run_instance()
+        said = self.sessions()                                # agy gives no list: say where it is
+        self.assertIn("agy conversations list", said)
+        self.assertNotIn("no sessions in this folder yet", said)
+        (self.home / "agy-list").write_text(AGY_LIST)
+        lines = [ln for ln in self.sessions().splitlines() if ln.strip()[:1].isdigit()]
+        self.assertEqual([ln.split()[3] for ln in lines], ["f485d273", "a2730a51", "203a6490"], "newest first")
+        self.assertTrue(lines[0].endswith("Write the tests for it"))
+        self.assertTrue(lines[1].endswith("(empty)"))
+        self.assertIn("cell agy -r f485d273", self.sessions())
+        self.assertEqual(cell.resolve_session(plan, self.cfg, "203a6490"), "203a6490-83d3-4018-9840-fe67e187fbc6",
+                         "the short id opens the conversation")
+        self.assertEqual(cell.resolve_session(plan, self.cfg, "nothing-like-it"), "nothing-like-it")
+        (self.home / "agy-list").write_text("No saved conversations found.\n")
+        self.assertIn("no sessions in this folder yet", self.sessions())
+        (self.home / "agy-list").write_text("203a6490 448.0 KB a new layout\n")    # rows cell cannot read
+        self.assertIn("agy conversations list", self.sessions())
 
 
 if __name__ == "__main__":

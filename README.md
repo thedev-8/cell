@@ -12,7 +12,7 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 |---|---|---|
 | Code | Compiled Rust binary | **One Python file, stdlib only** — read it all, edit it, no build step |
 | Adding a runtime | Edit source in ~12 places, rebuild | `cell runtime add` — **runtimes are data, not code** |
-| Adding an LLM subscription | Hardcoded provider list | `cell provider add` — **any Anthropic-compatible endpoint**, 10 presets built in |
+| Adding an LLM subscription | Hardcoded provider list | `cell provider add` — **any Anthropic-compatible endpoint**, 11 presets built in |
 | Model | Stored, never applied | Applied: seeded into `settings.json` (claude) or passed as a flag (kimi, custom) |
 | Bad runtime/provider name | Accepted silently, fails at `run` | **Fails at `add` time** with the list of valid names |
 | Before launch | Nothing | `cell show` — **dry-run: files, env, command, secrets masked** |
@@ -50,6 +50,9 @@ cell keys set zai                       # prompts for the key, hidden
 
 # Kimi Code subscription inside the kimi runtime
 cell add kimicode --runtime kimi --provider kimi --model kimi-code/k3 --login
+
+# Google Antigravity CLI (agy) with a Google AI subscription
+cell add agy --runtime antigravity --login
 
 cd my-project
 cell show glm                           # dry-run: what will happen, secrets masked
@@ -135,6 +138,7 @@ endpoints taken from each vendor's own Claude Code guide:
 | `qwen` | `https://coding-intl.dashscope.aliyuncs.com/apps/anthropic` | `DASHSCOPE_API_KEY` |
 | `ollama` | `http://localhost:11434` (no key) | — |
 | `kimi` | — (login inside the `kimi` runtime) | — |
+| `google` | — (login inside the `antigravity` runtime, or a Gemini API key there) | `GEMINI_API_KEY` |
 | `openai` | — (no Anthropic-compatible endpoint; use a proxy or the `kimi` runtime) | `OPENAI_API_KEY` |
 
 Anything else is one command:
@@ -246,6 +250,7 @@ Each runtime knows one environment variable that relocates its home directory:
 
 - `claude` → `CLAUDE_CONFIG_DIR`
 - `kimi` → `KIMI_CODE_HOME`
+- `antigravity` → none: see [A CLI with one home](#a-cli-with-one-home-antigravity)
 
 `cell run max` creates `.claude-env-max/` in the current project, merges
 cell-managed keys into `settings.json` (`env`, `model`, `permissions`,
@@ -270,6 +275,43 @@ cell add oc --runtime opencode --provider openai --model gpt-5.5
 
 A custom runtime receives the provider's key as its `key_env` variable
 (`OPENAI_API_KEY` here) plus the relocation variable; nothing else is assumed.
+
+### A CLI with one home (antigravity)
+
+Google's Antigravity CLI (`agy`) has no variable that moves its home, and it
+keeps the Google login in the system keyring. So it is not isolated: every
+project shares `~/.gemini` and one login. cell still runs it like any other
+blueprint:
+
+```bash
+cell runtime install antigravity         # the official installer, shown before it runs
+cell add agy --runtime antigravity --login
+cd my-project
+cell agy                                 # first time: agy opens the Google sign-in, once for all projects
+cell agy -p "explain this codebase"
+cell agy -c                              # continue the latest conversation
+cell sessions                            # agy's conversations, newest first
+cell agy -r 3f2a9c1e                     # open one by its short id
+cell edit agy --model MODEL              # optional: without it agy keeps your /model choice
+cell edit agy --permissions plan         # plan, accept-edits, auto, or bypass (never asks)
+```
+
+What differs from an isolated runtime:
+
+- The env dir (`.antigravity-env-agy/`) holds only cell's marker file. Login,
+  settings and conversations stay in `~/.gemini`; `cell clean` never touches it.
+- A persona is copied to `.agents/rules/cell-agy.md` in the project (agy reads
+  its rules from there), refreshed on every run and kept out of git. A file of
+  that name that cell did not write is left alone.
+- `cell sessions` shows agy's own list (`agy conversations list`): one list
+  for every folder, because agy does not say where a conversation began.
+  `cell agy -r` without an ID is refused with the commands that work: agy
+  resumes by ID only and has no picker flag.
+- A Gemini API key instead of the subscription: `cell add agk --runtime antigravity`
+  then `cell keys set google`. cell passes the setting agy needs to use the key.
+- `cell doctor` asks agy whether it is signed in.
+
+Any other CLI without such a variable: `cell runtime add NAME --binary BIN --shared-home`.
 
 ## Hooks and seed files
 
