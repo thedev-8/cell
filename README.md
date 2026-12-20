@@ -311,6 +311,8 @@ What differs from an isolated runtime:
   this folder with the help of the folder records in agy's home;
   `cell sessions --all` shows every conversation with its folder. Without
   those records it is one list for every folder.
+- `cell learn` learns from agy chats too
+  ([how](#self-improving-instructions)).
 - `cell agy -r ID` opens a conversation from any folder, and it then counts as
   that folder's latest. `cell agy -r` without an ID is refused with the
   commands that work: agy resumes by ID only and has no picker flag.
@@ -386,6 +388,17 @@ there, and cell keeps it out of git (the repo's `.git/info/exclude`, and your
 global git ignore file, so a repo created later can't commit it either). Rules that read
 like planted instructions ("ignore previous instructions", a download piped
 into a shell, a key value, hidden markup) are refused, whoever adds them.
+
+Antigravity chats are learned from as well, when the blueprint has a persona
+file. agy never says when a chat ends, so it tells cell of each turn (the
+`Stop` hook in [cell's plugin](#a-cli-with-one-home-antigravity)) and cell
+reads the chat once its log has been quiet for 10 minutes, at the next
+`cell run` or turn; `cell learn now` reads the one in this folder at once.
+The analysis is still the headless claude call, because that one runs
+without tools: it uses a claude env of the same project, else the one
+learning used last. The rules land in the same persona file, and the copy
+agy reads also carries the rules learned for that project.
+Off for one blueprint: `cell edit agy --no-hooks session_end`.
 
 Sessions with fewer than three prompts are skipped, a session is analysed
 only once (a resumed one only for its new prompts), and the list for

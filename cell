@@ -59,7 +59,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 
 
 class CellError(Exception):
@@ -139,6 +139,8 @@ def templates_dir() -> Path:
 #                 env gets, and the hooks below (plugin.json, skills/NAME/SKILL.md, hooks.json)
 #   hook_events   cell hook -> the CLI's event, for the hooks this CLI can run
 #   edit_tools    the CLI's file-writing tools -> the Claude Code tool a hook command expects
+#   session_log   the form of the chat logs its hooks name (transcriptPath): "agy". With it
+#                 `cell learn` learns from this CLI's chats too
 DEFAULT_RUNTIMES = {
     "claude": {
         "binary": "claude",
@@ -204,6 +206,7 @@ DEFAULT_RUNTIMES = {
         "hook_events": {"stop": "Stop", "post_tool_use": "PostToolUse"},
         "edit_tools": {"write_file": "Write", "edit_file": "Edit", "write_to_file": "Write",
                        "replace_file_content": "Edit", "multi_replace_file_content": "Edit"},
+        "session_log": "agy",
         "install_unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         "install_windows": "irm https://antigravity.google/cli/install.ps1 | iex",
     },
@@ -1036,8 +1039,11 @@ def write_project_persona(plan, target: Path):
         if body is None:
             raise CellError(f"persona '{persona}' is neither a template ({', '.join(template_names())}) "
                             f"nor an existing file")
+    here = str(plan["env_dir"].parent.resolve())  # rules learned for this project only: this CLI reads no CLAUDE.local.md
+    local = [r["text"] for r in learn_state()["rules"] if not _is_global(r) and r.get("root") == here]
+    learned = "".join(["\n\n", LEARN_PROJECT_HEADING, "\n\n"] + [f"- {t}\n" for t in local]).rstrip("\n") if local else ""
     text = (f"{rt.get('persona_header') or ''}{PERSONA_MARK} '{plan['name']}': a copy, refreshed on every "
-            f"'cell run'. Change the blueprint's persona, not this file. -->\n\n{body.strip()}\n")
+            f"'cell run'. Change the blueprint's persona, not this file. -->\n\n{body.strip()}{learned}\n")
     cap = int(rt.get("persona_max_bytes") or 0)
     size = len(text.encode("utf-8"))
     if cap and size > cap:
@@ -1072,7 +1078,10 @@ def bridged_hooks(rt: dict, cfg) -> dict:
     events = rt.get("hook_events") or {}
     if os.name == "nt":                          # the launcher below is a sh script
         return {}
-    return {k: events[k] for k, cmd in sorted((cfg.get("hooks") or {}).items()) if cmd and k in events}
+    out = {k: events[k] for k, cmd in (cfg.get("hooks") or {}).items() if cmd and k in events}
+    if "stop" in events and learning_on(cfg) and rt.get("session_log") in SESSION_LOGS:
+        out.setdefault("stop", events["stop"])   # learning reads a chat once it is quiet: it has to hear of each turn
+    return dict(sorted(out.items()))
 
 
 def plugin_skills() -> dict:
@@ -1141,15 +1150,15 @@ def write_cli_plugin(plan, cfg):
         warn(f"could not update cell's plugin in {d}: {e}")
 
 
-def bridge_blueprint(cfg, runtime: str, cwd: Path, runtimes):
-    """The blueprint of this runtime that cell ran last in cwd (None = never)."""
+def bridge_instance(cfg, runtime: str, cwd: Path, runtimes):
+    """The env dir of this runtime that cell ran last in cwd: {name, path, …} (None = never)."""
     def last_run(inst):
         try:
             return (inst["path"] / META_FILE).stat().st_mtime
         except OSError:
             return 0.0
     here = [i for i in find_instances(cwd, runtimes) if i["runtime"] == runtime and i["name"] in cfg["blueprints"]]
-    return max(here, key=last_run)["name"] if here else None
+    return max(here, key=last_run) if here else None
 
 
 def bridge_event(rt: dict, key: str, payload: dict):
@@ -1203,11 +1212,20 @@ def run_bridged_hook(cfg, runtime: str, key: str, payload) -> dict:
     rt = runtimes.get(runtime) or {}
     cmd = (cfg.get("hooks") or {}).get(key)
     cwd = payload.get("cwd") if isinstance(payload, dict) else None
-    if not cmd or key not in (rt.get("hook_events") or {}) or not isinstance(cwd, str) or not Path(cwd).is_dir():
+    if key not in (rt.get("hook_events") or {}) or not isinstance(cwd, str) or not Path(cwd).is_dir():
         return {}
-    name = bridge_blueprint(cfg, runtime, Path(cwd), runtimes)
-    if name is None or not (cfg["blueprints"][name].get("hooks") or {}).get(key, True):
-        return {}                                # cell never ran this CLI here, or the blueprint has the hook off
+    inst = bridge_instance(cfg, runtime, Path(cwd), runtimes)
+    if inst is None:
+        return {}                                # cell never ran this CLI in that folder
+    name = inst["name"]
+    if key == "stop":
+        try:                                     # learning's bookkeeping must never cost the user their own hook
+            learn_mark_chat(cfg, rt, name, inst["path"], payload)
+            learn_sweep(cfg)
+        except OSError as e:
+            print(f"cell learn: {e}", file=sys.stderr)
+    if not cmd or not (cfg["blueprints"][name].get("hooks") or {}).get(key, True):
+        return {}                                # no such hook, or the blueprint has it off
     event = bridge_event(rt, key, payload)
     if event is None:
         return {}
@@ -2134,11 +2152,15 @@ def cmd_run(args, cfg):
             note(f"first launch: {binary} will ask you to log in; that login stays private to this env dir")
     else:
         print(f"→ {plan['env_dir']}")
-    if plan["rt"].get("config") == "claude":
+    if plan["rt"].get("config") == "claude" or plan["rt"].get("session_log") in SESSION_LOGS:
         try:
             learn_notices(cfg)
         except OSError as e:                     # a full disk must not stop the session from starting
             warn(f"could not check learned rules: {e}")
+    try:
+        learn_sweep(cfg)                         # chats of a CLI with no end event, quiet since
+    except OSError as e:
+        warn(f"could not start learning from earlier chats: {e}")
     history_snapshot()                    # edits since the last run become one undoable change
     sys.stdout.flush()
     exec_runtime(cmd, env)
@@ -6559,6 +6581,10 @@ def cmd_undo(args, cfg):
 # Each rule must quote the user's own words and pass a planted-instruction
 # check; a full list waits for `cell learn merge`; every change is in
 # `cell history` and can be taken back with `cell undo`.
+# A CLI without a session-end event (antigravity) tells cell of each turn
+# instead (its Stop hook): the chat is remembered and read once its log has
+# been quiet for LEARN_QUIET seconds, at the next `cell run` or turn. The
+# analysis is still a claude call: the one that runs without tools.
 
 LEARN_START = "<!-- cell:learned:start (managed by 'cell learn'; edit with 'cell learn remove N') -->"
 LEARN_END = "<!-- cell:learned:end -->"
@@ -6566,6 +6592,7 @@ LEARN_LOCAL_FILE = "CLAUDE.local.md"   # Claude Code loads it in its folder and 
 LEARN_MAX_RULES = 25                   # rules every session loads
 LEARN_MAX_PROJECT = 15                 # rules one project loads
 LEARN_MIN_PROMPTS = 3                  # shorter sessions teach nothing
+LEARN_QUIET = 600                      # seconds of silence after which a chat with no end event counts as over
 LEARN_GLOBAL_HEADING = "## Learned from past sessions"
 LEARN_PROJECT_HEADING = "## Learned for this project (cell learn)"
 LEARN_PROMPT = """You keep a short list of standing rules for an AI coding assistant, learned from how its user corrects it.
@@ -6719,12 +6746,13 @@ def learn_log(msg: str):
 
 
 def learn_targets(cfg) -> list:
-    """Persona files of blueprints that learn: claude runtime + a file persona."""
+    """Persona files of blueprints that learn: a file persona, and a runtime
+    whose sessions cell can read (claude, or one with a session_log)."""
     out = []
     runtimes = get_runtimes(cfg)
     for name, bp in sorted(cfg.get("blueprints", {}).items()):
-        persona = bp.get("persona") or ""
-        if (runtimes.get(bp.get("runtime")) or {}).get("config") != "claude" or not persona:
+        persona, rt = bp.get("persona") or "", runtimes.get(bp.get("runtime")) or {}
+        if not persona or not (rt.get("config") == "claude" or rt.get("session_log") in SESSION_LOGS):
             continue
         p = Path(persona).expanduser()
         if p.is_file():
@@ -6871,35 +6899,74 @@ def write_learned_block(cfg, rules: list):
     return written
 
 
-def _transcript_dialog(path: Path, skip=0, limit_chars=24000):
+def _claude_events(path: Path):
+    """('assistant' | 'user', text) for each message of a claude session log."""
+    with open(path, "rb") as f:
+        for raw in f:
+            if b'"type":"user"' not in raw and b'"type":"assistant"' not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
+                continue                         # a compaction summary is the model's text, not the user's
+            c = (d.get("message") or {}).get("content")
+            if isinstance(c, list):
+                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+            if not isinstance(c, str) or not c.strip():
+                continue
+            if d.get("type") == "assistant":
+                yield "assistant", c
+            elif not c.lstrip().startswith("<"):
+                yield "user", c
+
+
+_AGY_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+
+
+def _agy_events(path: Path):
+    """The same for an antigravity chat log (transcript_full.jsonl). What the
+    user typed sits inside <USER_REQUEST>; the rest of that step is the CLI's
+    own notes. Slash commands and steps the user did not type are left out."""
+    with open(path, "rb") as f:
+        for raw in f:
+            if b"USER_INPUT" not in raw and b"PLANNER_RESPONSE" not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            c = d.get("content") if isinstance(d, dict) else None
+            if not isinstance(c, str) or not c.strip():
+                continue
+            if d.get("type") == "PLANNER_RESPONSE":
+                yield "assistant", c
+            elif d.get("type") == "USER_INPUT" and d.get("source") == "USER_EXPLICIT":
+                m = _AGY_REQUEST.search(c)
+                if m and m.group(1) and not m.group(1).startswith(("/", "<")):
+                    yield "user", m.group(1)
+
+
+SESSION_LOGS = {"claude": ("Claude", _claude_events), "agy": ("Agent", _agy_events)}   # form -> (speaker, reader)
+
+
+def _transcript_dialog(path: Path, skip=0, limit_chars=24000, form="claude"):
     """(user prompts in total, new ones after `skip`, their 'Claude: … / User: …'
-    text, and the users' own words for evidence checks) from a claude session log."""
+    text, and the users' own words for evidence checks) from a session log."""
+    speaker, events = SESSION_LOGS[form]
     turns, users, last_assistant, prompts = [], [], "", 0
     try:
-        with open(path, "rb") as f:
-            for raw in f:
-                if b'"type":"user"' not in raw and b'"type":"assistant"' not in raw:
-                    continue
-                try:
-                    d = json.loads(raw)
-                except ValueError:
-                    continue
-                if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
-                    continue                     # a compaction summary is the model's text, not the user's
-                c = (d.get("message") or {}).get("content")
-                if isinstance(c, list):
-                    c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
-                if not isinstance(c, str) or not c.strip():
-                    continue
-                c = " ".join(c.split())
-                if d.get("type") == "assistant":
-                    last_assistant = c
-                elif not c.startswith("<"):
-                    prompts += 1
-                    if prompts > skip:
-                        turns.append(f"Claude: {last_assistant[-400:]}\nUser: {c[:1500]}")
-                        users.append(c)
-                    last_assistant = ""
+        for role, c in events(path):
+            c = " ".join(c.split())
+            if role == "assistant":
+                last_assistant = c
+            else:
+                prompts += 1
+                if prompts > skip:
+                    turns.append(f"{speaker}: {last_assistant[-400:]}\nUser: {c[:1500]}")
+                    users.append(c)
+                last_assistant = ""
     except OSError:
         return 0, 0, "", ""
     text, out = 0, []
@@ -6909,6 +6976,64 @@ def _transcript_dialog(path: Path, skip=0, limit_chars=24000):
         out.append(t)
         text += len(t)
     return prompts, len(turns), "\n\n".join(reversed(out)), " ".join(users)
+
+
+def learning_on(cfg) -> bool:
+    return str((cfg.get("hooks") or {}).get("session_end", "")).endswith("learn hook")
+
+
+def _learn_spawn(transcript, env_dir, project: str, sid: str = ""):
+    """Analyse one session in the background (`cell learn run`), so nothing waits for it."""
+    learn_dir().mkdir(parents=True, exist_ok=True)
+    with open(learn_dir() / "learn.log", "a") as log:
+        subprocess.Popen([sys.executable, str(Path(sys.argv[0]).resolve()), "learn", "run", str(transcript),
+                          "--env-dir", str(env_dir), "--project", project] + (["--session", sid] if sid else []),
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+
+def learn_mark_chat(cfg, rt: dict, name: str, env_dir: Path, payload: dict):
+    """A turn ended in a CLI that never says when a chat is over: remember the
+    chat (its hook names the log), so learn_sweep reads it once it is quiet."""
+    sid, log = payload.get("conversationId"), payload.get("transcriptPath")
+    bp = cfg["blueprints"].get(name) or {}
+    if not (learning_on(cfg) and rt.get("session_log") in SESSION_LOGS and bp.get("persona")
+            and (bp.get("hooks") or {}).get("session_end", True)
+            and isinstance(sid, str) and sid and isinstance(log, str) and log):
+        return
+    if payload.get("rootConversationId") not in (None, "", sid):
+        return                                   # a subagent's own conversation: nothing the user typed
+    chat = {"log": log, "env_dir": str(env_dir), "project": str(payload.get("cwd") or "")}
+    if (learn_state().get("chats") or {}).get(sid) == chat:
+        return
+    with learn_lock():
+        state = learn_state()
+        state.setdefault("chats", {})[sid] = chat
+        save_learn_state(state)
+
+
+def learn_sweep(cfg, quiet: int = LEARN_QUIET) -> list:
+    """Start the analysis of every remembered chat whose log has been quiet
+    long enough (or is gone). Returns the chats handed over."""
+    if not learning_on(cfg) or not learn_state().get("chats"):
+        return []
+    now, due = time.time(), {}
+    with learn_lock():                           # two sweeps at once must not start the same chat twice
+        state = learn_state()
+        chats = state.get("chats") if isinstance(state.get("chats"), dict) else {}
+        for sid, chat in list(chats.items()):
+            try:
+                if now - Path(chat["log"]).stat().st_mtime < quiet:
+                    continue
+                due[sid] = chat
+            except (OSError, KeyError, TypeError):
+                pass                             # the log is gone, or the entry is not one of ours: forget it
+            del chats[sid]
+        if len(chats) != len(state.get("chats") or {}) or due:
+            state["chats"] = chats
+            save_learn_state(state)
+    for sid, chat in due.items():
+        _learn_spawn(chat["log"], chat.get("env_dir", ""), str(chat.get("project") or ""), sid)
+    return sorted(due)
 
 
 def _learn_env(cfg, name: str, env_dir: Path) -> dict:
@@ -6956,19 +7081,25 @@ def _learn_ask(cfg, name: str, env_dir: Path, prompt: str, timeout: int = 300) -
     return data
 
 
-def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") -> list:
-    """Analyse one session; store and apply new rules. Returns the new rule texts."""
+def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "", sid: str = "") -> list:
+    """Analyse one session; store and apply new rules. Returns the new rule texts.
+    sid: the session's id, when the log's file name is not it."""
     meta = read_meta(env_dir)
     name = meta.get("name", "")
     bp = cfg["blueprints"].get(name) or {}
+    rt = get_runtimes(cfg).get(bp.get("runtime") or meta.get("runtime")) or {}
+    form = "claude" if rt.get("config") == "claude" or not rt else rt.get("session_log")
     persona = Path(bp.get("persona") or "").expanduser() if bp.get("persona") else None
     if not persona or not persona.is_file():
         learn_log(f"skip {transcript.name}: blueprint '{name}' has no persona file to learn into")
         return []
+    if form not in SESSION_LOGS:
+        learn_log(f"skip {transcript.name}: cell cannot read the session logs of runtime '{bp.get('runtime')}'")
+        return []
     state = learn_state()
     seen = state.setdefault("seen", {})
-    sid = transcript.stem
-    total, fresh, dialog, user_words = _transcript_dialog(transcript, skip=int(seen.get(sid, 0)))
+    sid = sid or transcript.stem
+    total, fresh, dialog, user_words = _transcript_dialog(transcript, skip=int(seen.get(sid, 0)), form=form)
     if fresh < LEARN_MIN_PROMPTS:
         learn_log(f"skip {sid[:8]}: {fresh} new prompt(s) since last analysis")
         return []
@@ -6988,9 +7119,15 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") 
     prompt = LEARN_PROMPT.format(persona=persona_text.strip() or "(none)", dialog=dialog,
                                  rules="\n".join(f"- {r['text']}" for r in everywhere + local) or "(none)")
     try:
-        found = _learn_ask(cfg, name, env_dir, prompt).get("rules", [])
+        asker = (name, env_dir) if form == "claude" else _learn_call_target(cfg, state, root)
+    except CellError:
+        learn_log(f"skip {sid[:8]}: a chat of '{name}' is analysed by claude, without tools, and no claude "
+                  f"blueprint with a persona has an env dir yet (start one once, e.g. cell max)")
+        return []
+    try:
+        found = _learn_ask(cfg, asker[0], asker[1], prompt).get("rules", [])
     except CellError as e:
-        learn_log(f"claude call failed for {transcript.name}: {e}")
+        learn_log(f"claude call failed for {sid[:8]} ({transcript.name}): {e}")
         return []
 
     def norm(x):
@@ -6998,7 +7135,7 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "") 
 
     with learn_lock():
         return _apply_learned(cfg, learn_state(), found, norm(user_words), sid, total, project, root, can_local,
-                              name, env_dir, asked_with, norm)
+                              asker[0], asker[1], asked_with, norm)
 
 
 def _apply_learned(cfg, state, found, said, sid, total, project, root, can_local, name, env_dir, asked_with, norm):
@@ -7074,12 +7211,14 @@ def learn_notices(cfg):
             save_learn_state(state)
 
 
-def _learn_call_target(cfg, state) -> tuple:
-    """(blueprint, env dir) for a claude call made outside a session."""
+def _learn_call_target(cfg, state, start=None) -> tuple:
+    """(blueprint, env dir) for a claude call made outside a claude session:
+    a claude env in this project (start, else the current folder), else the
+    one learning used last."""
     runtimes = get_runtimes(cfg)
     learners = {n for n, bp in cfg["blueprints"].items()
                 if (runtimes.get(bp.get("runtime")) or {}).get("config") == "claude" and bp.get("persona")}
-    for inst in find_instances(project_root(Path.cwd()), runtimes):
+    for inst in find_instances(project_root(Path(start) if start else Path.cwd()), runtimes):
         if inst["name"] in learners:
             return inst["name"], inst["path"]
     last = state.get("last_env") or {}
@@ -7224,16 +7363,12 @@ def cmd_learn(args, cfg):
         tp, env_dir = data.get("transcript_path"), os.environ.get("CLAUDE_CONFIG_DIR")
         if not tp or not env_dir:
             return
-        learn_dir().mkdir(parents=True, exist_ok=True)
-        with open(learn_dir() / "learn.log", "a") as log:
-            subprocess.Popen([sys.executable, str(Path(sys.argv[0]).resolve()), "learn", "run",
-                              tp, "--env-dir", env_dir, "--project", data.get("cwd") or ""],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        _learn_spawn(tp, env_dir, data.get("cwd") or "")
         return
     if action == "run":
         if not args.target or not args.env_dir:
             raise CellError("usage: cell learn run TRANSCRIPT --env-dir DIR")
-        learn_from_session(cfg, Path(args.env_dir), Path(args.target), args.project or "")
+        learn_from_session(cfg, Path(args.env_dir), Path(args.target), args.project or "", args.session or "")
         return
     if action == "on":
         if not learn_targets(cfg):
@@ -7244,6 +7379,10 @@ def cmd_learn(args, cfg):
         print("learning on: when a claude session ends, cell looks for corrections and adds rules to:")
         for f in learn_targets(cfg):
             print(f"  {f}")
+        for rt_name, rt in sorted(get_runtimes(cfg).items()):
+            if rt.get("session_log") in SESSION_LOGS:
+                print(f"{rt_name} chats too: {rt['binary']} never says when a chat ends, so cell reads one once it "
+                      f"has been quiet for {LEARN_QUIET // 60} minutes (at the next 'cell run' or turn)")
         print(f"(rules for one project only go into that project's {LEARN_LOCAL_FILE}, kept out of git)")
         print("applies to each env on its next 'cell run'. Review anytime: cell learn")
         return
@@ -7264,11 +7403,25 @@ def cmd_learn(args, cfg):
             for s in (list_sessions(inst, runtimes, cwd) or []):
                 if s["layout"] == "claude" and s["here"]:
                     cands.append((s["mtime"], inst, s))
+        for sid, chat in (state.get("chats") or {}).items():       # a chat cell is still waiting on
+            if not isinstance(chat, dict):
+                continue
+            inst = next((i for i in find_instances(cwd, runtimes) if str(i["path"]) == chat.get("env_dir")
+                         and (not args.target or i["name"] == args.target.lower())), None)
+            if inst and Path(str(chat.get("log"))).is_file():
+                cands.append((Path(chat["log"]).stat().st_mtime, inst,
+                              {"id": sid, "path": Path(chat["log"]), "layout": "cli", "title": "its latest chat here"}))
         if not cands:
-            raise CellError("no claude session in this folder to learn from")
+            raise CellError("no session in this folder to learn from (a chat of a CLI like agy shows up here "
+                            "after its first turn, until cell has read it)")
         _, inst, s = max(cands, key=lambda c: c[0])
         print(f"analysing {inst['name']} session {short_id(s['id'])}: {session_title(s)[:70]} …")
-        new = learn_from_session(cfg, inst["path"], s["path"], str(cwd))
+        if s["layout"] == "cli":
+            with learn_lock():
+                st = learn_state()
+                (st.get("chats") or {}).pop(s["id"], None)
+                save_learn_state(st)
+        new = learn_from_session(cfg, inst["path"], s["path"], str(cwd), s["id"] if s["layout"] == "cli" else "")
         print("\n".join(f"  + {t}" for t in new) if new else "nothing new learned (details: cell learn log)")
         return
     if action == "log":
@@ -7326,6 +7479,9 @@ def _learn_edit(action, args, cfg, state):
 def _learn_list(cfg, state):
     on = str(cfg["hooks"].get("session_end", "")).endswith("learn hook")
     print(f"learning: {'on' if on else 'off'}" + ("" if on else "   (turn on: cell learn on)"))
+    if on and state.get("chats"):
+        print(f"{len(state['chats'])} chat(s) waiting: read once quiet for {LEARN_QUIET // 60} minutes, at the next "
+              f"'cell run'   (the one in this folder, now: cell learn now)")
     rules = state["rules"]
     if not rules:
         print("no rules learned yet")
@@ -7664,7 +7820,8 @@ def build_parser():
                         description="When a claude session ends, cell asks claude (headless, same login) which "
                                     "corrections or lasting preferences you expressed, and adds short rules to "
                                     "the blueprint's persona CLAUDE.md (rules for one project only: that "
-                                    "project's CLAUDE.local.md, kept out of git).")
+                                    "project's CLAUDE.local.md, kept out of git). An antigravity chat is read "
+                                    "the same way once it has been quiet for 10 minutes.")
     sp.add_argument("action", nargs="?",
                     choices=["list", "on", "off", "now", "add", "remove", "move", "merge", "log", "hook", "run"],
                     help="list (default) | on | off | now [NAME] | add \"RULE\" | remove N… | "
@@ -7674,6 +7831,7 @@ def build_parser():
     sp.add_argument("-y", "--yes", action="store_true", help="merge: apply without a question")
     sp.add_argument("--env-dir", help=argparse.SUPPRESS)
     sp.add_argument("--project", help=argparse.SUPPRESS)
+    sp.add_argument("--session", help=argparse.SUPPRESS)
 
     sp = sub.add_parser("history", help="every change to ~/.config/cell (rules, guides, tools); keys never recorded",
                         description="cell keeps a private git history of ~/.config/cell (never pushed anywhere). "
