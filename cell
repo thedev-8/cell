@@ -59,7 +59,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 
 
 class CellError(Exception):
@@ -135,6 +135,10 @@ def templates_dir() -> Path:
 #                 ({"conversations": {ID: {"summary": {"WorkspaceURIs": ["file:///…"]}}}})
 #   sessions_last      file in `home` naming the conversation its continue flag reopens,
 #                 per folder ({"/folder": ID}); a folder without one gets its nearest parent's
+#   plugin_dir    folder in `home` for a plugin of cell's own: the skills every claude
+#                 env gets, and the hooks below (plugin.json, skills/NAME/SKILL.md, hooks.json)
+#   hook_events   cell hook -> the CLI's event, for the hooks this CLI can run
+#   edit_tools    the CLI's file-writing tools -> the Claude Code tool a hook command expects
 DEFAULT_RUNTIMES = {
     "claude": {
         "binary": "claude",
@@ -196,6 +200,10 @@ DEFAULT_RUNTIMES = {
         "sessions_args": ["conversations", "list", "--sort", "age", "--limit", "0"],
         "sessions_folders": "antigravity-cli/cache/conversation_metadata.json",
         "sessions_last": "antigravity-cli/cache/last_conversations.json",
+        "plugin_dir": "config/plugins/cell",
+        "hook_events": {"stop": "Stop", "post_tool_use": "PostToolUse"},
+        "edit_tools": {"write_file": "Write", "edit_file": "Edit", "write_to_file": "Write",
+                       "replace_file_content": "Edit", "multi_replace_file_content": "Edit"},
         "install_unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         "install_windows": "irm https://antigravity.google/cli/install.ps1 | iex",
     },
@@ -1039,6 +1047,189 @@ def write_project_persona(plan, target: Path):
         target.write_text(text, encoding="utf-8")
 
 
+# --------------------------------------------------------------------------
+# cell's own plugin inside a shared-home CLI (antigravity):
+#   <home>/<plugin_dir>/  plugin.json  .cell  skills/NAME/…  hooks.json  hook
+# The skills are the ones every claude env gets (seed/claude/skills). The
+# hooks hand each event to `cell hook-bridge`, which runs the user's own hook
+# command in the project, in the form it was written for (Claude Code's).
+# --------------------------------------------------------------------------
+
+PLUGIN_MARK = ".cell"
+HOOK_PATH_ARGS = ("Path", "TargetFile")          # where the CLI's edit tools name the file
+HOOK_TIMEOUTS = {"stop": 120}                    # seconds; every other hook: 60
+
+
+def cli_plugin_dir(rt: dict):
+    """Where cell keeps its plugin in a shared-home CLI (None = this CLI gets none)."""
+    if not rt.get("plugin_dir") or not rt.get("home"):
+        return None
+    return Path(str(rt["home"])).expanduser() / str(rt["plugin_dir"])
+
+
+def bridged_hooks(rt: dict, cfg) -> dict:
+    """{cell hook: the CLI's event} for the configured hooks this CLI can run."""
+    events = rt.get("hook_events") or {}
+    if os.name == "nt":                          # the launcher below is a sh script
+        return {}
+    return {k: events[k] for k, cmd in sorted((cfg.get("hooks") or {}).items()) if cmd and k in events}
+
+
+def plugin_skills() -> dict:
+    """{name: folder} of the skills a plugin carries: the ones seeded into claude envs."""
+    return {d.name: d for d in sorted((seed_dir("claude") / "skills").glob("*")) if (d / "SKILL.md").is_file()}
+
+
+def cli_plugin_files(rt: dict, runtime: str, cfg) -> dict:
+    """{file name: text} of the plugin's own files (the skills are copied next to them)."""
+    files = {"plugin.json": json.dumps({"name": "cell"}, indent=2) + "\n",
+             PLUGIN_MARK: "Written by cell and refreshed on every 'cell run': do not edit.\n"
+                          f"Skills come from {seed_dir('claude') / 'skills'}, hooks from 'cell hooks'.\n"}
+    spec = {}
+    for key, event in bridged_hooks(rt, cfg).items():
+        handler = {"type": "command", "command": f"./hook {key}", "timeout": HOOK_TIMEOUTS.get(key, 60)}
+        if key != "post_tool_use":
+            spec[event] = [handler]
+        elif rt.get("edit_tools"):               # only after a file was written, not after every tool
+            spec[event] = [{"matcher": "|".join(sorted(rt["edit_tools"])), "hooks": [handler]}]
+    if spec:
+        files["hooks.json"] = json.dumps({"cell": spec}, indent=2) + "\n"
+        files["hook"] = (f"#!/bin/sh\n# written by cell: {rt['binary']} runs this for a hook; cell then runs your own hook command\n"
+                         f"exec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} "
+                         f"hook-bridge {shlex.quote(runtime)} \"$@\"\n")
+    return files
+
+
+def _same_tree(a: Path, b: Path) -> bool:
+    """Do two folders hold the same files with the same bytes?"""
+    def files(root):
+        return {f.relative_to(root): f for f in root.rglob("*") if f.is_file()}
+    fa, fb = files(a), files(b)
+    return fa.keys() == fb.keys() and all(fa[k].read_bytes() == fb[k].read_bytes() for k in fa)
+
+
+def write_cli_plugin(plan, cfg):
+    """Keep cell's plugin in a shared-home CLI up to date. It is one folder,
+    only cell's: a folder of that name cell did not write is left alone."""
+    rt = plan["rt"]
+    d = cli_plugin_dir(rt)
+    if d is None:
+        return
+    if d.exists() and not (d / PLUGIN_MARK).is_file():
+        warn(f"{d} exists and was not written by cell, so cell's skills and hooks are not installed in "
+             f"{rt['binary']}. Move that folder away and run again.")
+        return
+    files, skills = cli_plugin_files(rt, plan["runtime"], cfg), plugin_skills()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in files.items():
+            f = d / name
+            if not f.is_file() or f.read_text(encoding="utf-8") != text:
+                f.write_text(text, encoding="utf-8")
+            if name == "hook":
+                f.chmod(0o755)
+        for name in ("hooks.json", "hook"):
+            if name not in files:
+                (d / name).unlink(missing_ok=True)
+        for old in ((d / "skills").iterdir() if (d / "skills").is_dir() else ()):
+            if old.name not in skills or not old.is_dir() or not _same_tree(skills[old.name], old):
+                shutil.rmtree(old) if old.is_dir() else old.unlink()
+        for name, src in skills.items():
+            if not (d / "skills" / name).exists():
+                shutil.copytree(src, d / "skills" / name)
+    except OSError as e:
+        warn(f"could not update cell's plugin in {d}: {e}")
+
+
+def bridge_blueprint(cfg, runtime: str, cwd: Path, runtimes):
+    """The blueprint of this runtime that cell ran last in cwd (None = never)."""
+    def last_run(inst):
+        try:
+            return (inst["path"] / META_FILE).stat().st_mtime
+        except OSError:
+            return 0.0
+    here = [i for i in find_instances(cwd, runtimes) if i["runtime"] == runtime and i["name"] in cfg["blueprints"]]
+    return max(here, key=last_run)["name"] if here else None
+
+
+def bridge_event(rt: dict, key: str, payload: dict):
+    """A shared-home CLI's hook payload as the event Claude Code sends for the
+    same thing: the form hook commands are written for. None = Claude Code
+    would run no hook here."""
+    event = {"session_id": payload.get("conversationId") or "", "transcript_path": payload.get("transcriptPath") or "",
+             "cwd": payload.get("cwd") or "", "hook_event_name": camel(key)}
+    if key == "post_tool_use":
+        call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        tool = (rt.get("edit_tools") or {}).get(call.get("name"))
+        path = next((args[k] for k in HOOK_PATH_ARGS if isinstance(args.get(k), str) and args[k]), "")
+        if not tool or not path or payload.get("error"):
+            return None                          # not a file edit, or one that failed
+        event.update(tool_name=tool, tool_input={"file_path": path},
+                     tool_response={"result": payload.get("result") or ""})
+    elif key == "stop":
+        subagent = payload.get("rootConversationId") not in (None, "", payload.get("conversationId"))
+        if subagent or payload.get("terminationReason") in ("USER_CANCELED", "ERROR"):
+            return None                          # Claude Code's Stop is the main agent finishing a turn
+        event["stop_hook_active"] = bool(payload.get("continuationActive"))
+    return event
+
+
+def bridge_answer(key: str, payload: dict, code: int, stdout: str, stderr: str) -> dict:
+    """What a hook command answered, in Claude Code's form, as the answer the
+    shared-home CLI reads. A note for the agent goes after the tool's result."""
+    said = None
+    for text in (stdout, (stdout.strip().splitlines() or [""])[-1]):
+        try:
+            said = json.loads(text)
+            break
+        except ValueError:
+            continue
+    said = said if isinstance(said, dict) else {}
+    specific = said.get("hookSpecificOutput") if isinstance(said.get("hookSpecificOutput"), dict) else {}
+    blocked = code == 2 or said.get("decision") == "block"
+    reason = str(said.get("reason") or (stderr.strip() if code == 2 else "")) if blocked else ""
+    if key == "post_tool_use":
+        notes = [x for x in (str(specific.get("additionalContext") or ""), reason) if x]
+        if notes:
+            return {"overwriteResult": "\n\n".join([str(payload.get("result") or "The edit was applied."), *notes])}
+    elif key == "stop" and blocked:
+        return {"decision": "continue", "reason": reason}
+    return {}
+
+
+def run_bridged_hook(cfg, runtime: str, key: str, payload) -> dict:
+    runtimes = get_runtimes(cfg)
+    rt = runtimes.get(runtime) or {}
+    cmd = (cfg.get("hooks") or {}).get(key)
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    if not cmd or key not in (rt.get("hook_events") or {}) or not isinstance(cwd, str) or not Path(cwd).is_dir():
+        return {}
+    name = bridge_blueprint(cfg, runtime, Path(cwd), runtimes)
+    if name is None or not (cfg["blueprints"][name].get("hooks") or {}).get(key, True):
+        return {}                                # cell never ran this CLI here, or the blueprint has the hook off
+    event = bridge_event(rt, key, payload)
+    if event is None:
+        return {}
+    r = subprocess.run(["sh", "-c", cmd], cwd=cwd, input=json.dumps(event), capture_output=True, text=True,
+                       timeout=HOOK_TIMEOUTS.get(key, 60) - 5,
+                       env={**os.environ, "CLAUDE_PROJECT_DIR": cwd, "CELL_BLUEPRINT": name, "CELL_RUNTIME": runtime})
+    return bridge_answer(key, payload, r.returncode, r.stdout, r.stderr)
+
+
+def cmd_hook_bridge(args, cfg):
+    """`cell hook-bridge RUNTIME EVENT`, called by the launcher in cell's
+    plugin. stdin: the CLI's JSON. stdout: always one JSON object, exit 0, so
+    a failing hook of the user's never stops the agent; why it failed goes to
+    stderr, which the CLI logs."""
+    answer = {}
+    try:
+        answer = run_bridged_hook(cfg, args.runtime, hook_key(args.event), json.load(sys.stdin))
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        print(f"cell hook-bridge {args.runtime} {args.event}: {e}", file=sys.stderr)
+    print(json.dumps(answer))
+
+
 def kimi_register_provider(plan):
     """kimi keeps providers in its own config.toml; `kimi provider catalog add`
     fills it from the models.dev catalog. Done once per instance dir."""
@@ -1090,6 +1281,7 @@ def write_instance(plan, cfg, cwd: Path):
         refresh_arm_skill(env_dir)
     git_exclude_persona(cwd, plan["rt"])
     write_persona(plan)
+    write_cli_plugin(plan, cfg)
 
     if plan["rt"].get("config") == "claude":
         existing = load_settings(env_dir)
@@ -1836,7 +2028,7 @@ def _pick_blueprint(args, cfg) -> str:
                     f"Name it first: {example} [-r|-c|-p ...]")
 
 
-def _print_plan(plan, cmd, env, fresh_note=True):
+def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
     rt, env_dir = plan["rt"], plan["env_dir"]
     print(f"blueprint    {plan['name']}")
     print(f"runtime      {plan['runtime']} ({rt['binary']}: {which(rt['binary']) or 'NOT FOUND'})")
@@ -1851,6 +2043,10 @@ def _print_plan(plan, cmd, env, fresh_note=True):
         print(f"env dir      {env_dir}  ({'' if env_dir.exists() else 'will be created; '}cell's marker only)")
         print(f"home         {rt.get('home') or 'its own default'}  (shared by every project: {rt['binary']} "
               f"cannot be given a private one)")
+        if cli_plugin_dir(rt):
+            on = [k for k in bridged_hooks(rt, cfg or {}) if plan["hooks"].get(k, True)]
+            print(f"plugin       {_tilde(cli_plugin_dir(rt))}  skills: {', '.join(plugin_skills()) or 'none'}"
+                  f"   hooks: {', '.join(on) or 'none'}")
     else:
         print(f"env dir      {env_dir}{'' if env_dir.exists() else '  (will be created)'}")
     print(f"auth         {'login (runtime signs in itself)' if plan['auth'] == 'login' else (mask(plan['key']) + '  from ' + str(plan['key_src']) if plan['key'] else 'NO KEY')}")
@@ -1880,7 +2076,7 @@ def cmd_show(args, cfg):
     check_resume(plan, args.resume)
     resume = resolve_session(plan, cfg, args.resume)
     cmd, env = launch_command(plan, args.prompt, resume, args.cont, args.model, args.extra)
-    _print_plan(plan, cmd, env)
+    _print_plan(plan, cmd, env, cfg=cfg)
     if args.cont and plan["rt"].get("continue_flag"):
         continue_note(plan, Path.cwd())
     if plan["rt"].get("config") == "claude":
@@ -2547,6 +2743,11 @@ def cmd_hooks(args, cfg):
             print("no hooks configured (cell hooks set <event> '<command>', or cell hooks import <env-dir>)")
         for ev, cmd in hooks.items():
             print(f"  {ev:<20} -> {camel(ev)}\n      {cmd}")
+        for name, rt in sorted(get_runtimes(cfg).items()):
+            if hooks and cli_plugin_dir(rt):
+                also = bridged_hooks(rt, cfg)
+                print(f"{name} runs: {', '.join(also) or 'none of them'}"
+                      + ("" if len(also) == len(hooks) else f"   ({rt['binary']} has no event for the others)"))
     elif args.action == "set":
         if not args.event or not args.command:
             raise CellError("usage: cell hooks set <event> '<shell command>'   (event: stop, user_prompt_submit, post_compact, …)")
@@ -7394,10 +7595,15 @@ def build_parser():
     sp.add_argument("--force", action="store_true")
     sp.add_argument("-y", "--yes", action="store_true")
 
-    sp = sub.add_parser("hooks", help="claude hooks applied to every env: list, set, remove, import")
+    sp = sub.add_parser("hooks", help="hooks applied to every claude env (antigravity runs stop and post_tool_use too): "
+                                      "list, set, remove, import")
     sp.add_argument("action", nargs="?", default="list", choices=["list", "set", "remove", "import"])
     sp.add_argument("event", nargs="?", help="stop, user_prompt_submit, post_compact, … (import: env dir)")
     sp.add_argument("command", nargs="?")
+
+    sp = sub.add_parser("hook-bridge")           # not for people: the hook launcher in cell's plugin calls it
+    sp.add_argument("runtime")
+    sp.add_argument("event")
 
     sp = sub.add_parser("templates", help="persona templates")
     sp.add_argument("action", nargs="?", default="list", choices=["list", "show"])
@@ -7501,7 +7707,7 @@ COMMANDS = {
     "hooks": cmd_hooks, "templates": cmd_templates, "sessions": cmd_sessions,
     "clean": cmd_clean, "import": cmd_import, "init": cmd_init, "voice": cmd_voice,
     "learn": cmd_learn, "plugins": cmd_plugins, "vault": cmd_vault,
-    "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm,
+    "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "hook-bridge": cmd_hook_bridge,
 }
 
 

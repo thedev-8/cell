@@ -1193,6 +1193,121 @@ class SharedHomeRuntimeTests(FakeHome):
         self.assertIn("--continue", out.getvalue())
         self.assertIn("-c continues the one from", out.getvalue())
 
+    def seed_skill(self, name, text="---\nname: recall\ndescription: look things up\n---\n\nUse cell sessions --find.\n"):
+        d = self.cfgdir / "seed" / "claude" / "skills" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(text)
+        return d
+
+    def test_agy_gets_cells_skills_and_hooks_as_one_plugin(self):
+        self.add()
+        self.cfg["hooks"] = {"stop": "true", "post_tool_use": "true", "session_end": "cell learn hook"}
+        recall, arm = self.seed_skill("recall"), self.seed_skill("arm")
+        (arm / "extra.txt").write_text("more")
+        (self.cfgdir / "seed" / "claude" / "skills" / "off").mkdir()       # an empty folder is no skill
+        _, err = self.run_instance()
+        self.assertEqual(err, "")
+        plugin = self.home / ".gemini" / "config" / "plugins" / "cell"
+        self.assertEqual(json.loads((plugin / "plugin.json").read_text()), {"name": "cell"})
+        self.assertEqual(sorted(d.name for d in (plugin / "skills").iterdir()), ["arm", "recall"])
+        self.assertEqual((plugin / "skills" / "recall" / "SKILL.md").read_text(), (recall / "SKILL.md").read_text())
+        self.assertEqual((plugin / "skills" / "arm" / "extra.txt").read_text(), "more")
+        hooks = json.loads((plugin / "hooks.json").read_text())["cell"]
+        self.assertEqual(sorted(hooks), ["PostToolUse", "Stop"], "agy has no event for session_end")
+        self.assertEqual(hooks["Stop"][0]["command"], "./hook stop")
+        self.assertEqual(hooks["PostToolUse"][0]["hooks"][0]["command"], "./hook post_tool_use")
+        self.assertIn("edit_file", hooks["PostToolUse"][0]["matcher"].split("|"), "only after a file was written")
+        self.assertIn("write_file", hooks["PostToolUse"][0]["matcher"].split("|"))
+        self.assertTrue(os.access(plugin / "hook", os.X_OK))
+        self.assertIn("hook-bridge antigravity", (plugin / "hook").read_text())
+        (recall / "SKILL.md").write_text("---\nname: recall\ndescription: newer\n---\n")
+        shutil.rmtree(arm)
+        self.cfg["hooks"] = {"session_end": "cell learn hook"}
+        self.run_instance()
+        self.assertEqual([d.name for d in (plugin / "skills").iterdir()], ["recall"], "the plugin follows the seed")
+        self.assertIn("newer", (plugin / "skills" / "recall" / "SKILL.md").read_text())
+        self.assertFalse((plugin / "hooks.json").exists(), "no hook agy can run: no hooks file")
+        self.assertFalse((plugin / "hook").exists())
+        (plugin / ".cell").unlink()                           # now it is somebody else's plugin of that name
+        (plugin / "plugin.json").write_text('{"name": "mine"}')
+        self.cfg["hooks"] = {"stop": "true"}
+        _, err = self.run_instance()
+        self.assertIn("was not written by cell", err)
+        self.assertEqual(json.loads((plugin / "plugin.json").read_text()), {"name": "mine"})
+        self.assertFalse((plugin / "hooks.json").exists())
+
+    def bridge(self, event, payload):
+        out, err, stdin = io.StringIO(), io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO(payload if isinstance(payload, str) else json.dumps(payload))
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                cell.cmd_hook_bridge(Namespace(runtime="antigravity", event=event), self.cfg)
+        finally:
+            sys.stdin = stdin
+        return json.loads(out.getvalue()), err.getvalue()
+
+    def test_agy_hooks_run_the_users_own_command_in_the_project(self):
+        note = '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"check: a key is in the code"}}'
+        self.cfg["hooks"] = {"post_tool_use": f"cat > seen.json; printf '%s' '{note}'",
+                             "stop": 'echo "$CELL_BLUEPRINT" > stopped'}
+        self.add()
+        self.run_instance()
+        os.chdir(self.home)                                   # agy runs a hook from the plugin folder, not the project
+        seen, stopped = self.proj / "seen.json", self.proj / "stopped"
+        write = {"cwd": str(self.proj), "conversationId": "c1", "rootConversationId": "c1", "error": "",
+                 "result": "Created file.", "hookEventName": "PostToolUse",
+                 "toolCall": {"id": "t1", "name": "write_file", "args": {"Path": str(self.proj / "app.py"), "Content": "x"}}}
+        answer, _ = self.bridge("post_tool_use", write)
+        self.assertEqual(answer, {"overwriteResult": "Created file.\n\ncheck: a key is in the code"},
+                         "the note follows what the tool said")
+        event = json.loads(seen.read_text())                  # the command got Claude Code's form, in the project
+        self.assertEqual((event["tool_name"], event["tool_input"]["file_path"], event["session_id"], event["hook_event_name"]),
+                         ("Write", str(self.proj / "app.py"), "c1", "PostToolUse"))
+        edit = json.loads(json.dumps(write))
+        edit["toolCall"].update(name="edit_file")
+        self.bridge("post_tool_use", edit)
+        self.assertEqual(json.loads(seen.read_text())["tool_name"], "Edit")
+        seen.unlink()
+        for other in ({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}, {"error": "no such file"},
+                      {"cwd": str(self.home / "work")}):        # another tool; a failed edit; a folder cell never ran agy in
+            self.assertEqual(self.bridge("post_tool_use", {**write, **other})[0], {})
+            self.assertFalse(seen.exists(), other)
+
+        stop = {"cwd": str(self.proj), "conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"}
+        for quiet in ({"terminationReason": "USER_CANCELED"}, {"terminationReason": "ERROR"}, {"rootConversationId": "c0"}):
+            self.assertEqual(self.bridge("stop", {**stop, **quiet})[0], {})
+            self.assertFalse(stopped.exists(), f"no Stop for {quiet}")
+        self.assertEqual(self.bridge("Stop", stop)[0], {})
+        self.assertEqual(stopped.read_text().strip(), "agy", "ran in the project, knowing its blueprint")
+        stopped.unlink()
+        self.cfg["blueprints"]["agy"]["hooks"] = {"stop": False}     # cell edit agy --no-hooks stop
+        self.bridge("stop", stop)
+        self.assertFalse(stopped.exists())
+        self.cfg["blueprints"]["agy"]["hooks"] = {}
+
+        self.cfg["hooks"]["stop"] = """echo '{"decision":"block","reason":"tests still fail"}'"""
+        self.assertEqual(self.bridge("stop", stop)[0], {"decision": "continue", "reason": "tests still fail"})
+        self.cfg["hooks"]["post_tool_use"] = "echo 'never commit .env' >&2; exit 2"
+        self.assertEqual(self.bridge("post_tool_use", write)[0], {"overwriteResult": "Created file.\n\nnever commit .env"})
+        self.cfg["hooks"]["post_tool_use"] = "exit 1"
+        self.assertEqual(self.bridge("post_tool_use", write)[0], {}, "a hook that fails never stops the agent")
+        answer, err = self.bridge("post_tool_use", "not json")
+        self.assertEqual(answer, {})
+        self.assertIn("cell hook-bridge antigravity post_tool_use", err)
+
+    def test_show_names_the_plugin(self):
+        self.add()
+        self.cfg["hooks"] = {"stop": "true", "session_end": "cell learn hook"}
+        self.cfg["blueprints"]["agy"]["hooks"] = {"stop": True, "session_end": True}
+        self.seed_skill("recall")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_show(Namespace(name="agy", api_key=None, resume=None, prompt=None, cont=False, model=None,
+                                    extra=None), self.cfg)
+            cell.cmd_hooks(Namespace(action="list", event=None, command=None), self.cfg)
+        self.assertIn(os.path.join("config", "plugins", "cell") + "  skills: recall   hooks: stop", out.getvalue())
+        self.assertIn("antigravity runs: stop   (agy has no event for the others)", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

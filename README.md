@@ -314,6 +314,17 @@ What differs from an isolated runtime:
 - `cell agy -r ID` opens a conversation from any folder, and it then counts as
   that folder's latest. `cell agy -r` without an ID is refused with the
   commands that work: agy resumes by ID only and has no picker flag.
+- Skills and hooks reach agy through one plugin of cell's own,
+  `~/.gemini/config/plugins/cell`, refreshed on every `cell agy`. It carries
+  the skills every claude env gets (`/recall`, `/arm`, `/voice`: whatever is in
+  `~/.config/cell/seed/claude/skills/`) and two of your hooks: `stop` (after
+  each turn) and `post_tool_use` (after agy writes or edits a file). agy runs
+  them only in folders where `cell agy` was started. Your hook commands stay
+  as they are: cell hands them the same input Claude Code gives, runs them in
+  the project folder, and passes a note they return on to the agent.
+  Off for one blueprint: `cell edit agy --no-hooks stop post_tool_use`.
+  Off altogether: `agy plugin disable cell`. A folder of that name that cell
+  did not write is left alone. agy has no event for the other hooks.
 - A Gemini API key instead of the subscription: `cell add agk --runtime antigravity`
   then `cell keys set google`. cell passes the setting agy needs to use the key.
 - `cell doctor` asks agy whether it is signed in.
@@ -329,6 +340,9 @@ cell hooks set stop 'git add -A && git commit -qm "auto: $(date -u +%FT%TZ)" || 
 cell hooks import .claude-env-max     # or copy them from an env helo made
 cell edit max --no-hooks stop          # per-blueprint opt-out
 ```
+
+The antigravity runtime runs `stop` and `post_tool_use` too
+([how](#a-cli-with-one-home-antigravity)); `cell hooks` says which.
 
 `cell hooks import` also copies the env's `hooks/` scripts into
 `~/.config/cell/seed/claude/`. Everything under `seed/<runtime>/` is copied
