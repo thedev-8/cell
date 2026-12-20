@@ -1089,10 +1089,27 @@ class SharedHomeRuntimeTests(FakeHome):
             cell.cmd_runtime(Namespace(action="list", name=None), cfg)
         self.assertIn("(shared home)", out.getvalue())
 
-    def sessions(self) -> str:
+    def sessions(self, all=False) -> str:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            cell.cmd_sessions(Namespace(name=None, limit=10, all=False), self.cfg)
+            cell.cmd_sessions(Namespace(name=None, limit=10, all=all), self.cfg)
+        return out.getvalue()
+
+    def agy_records(self, began=None, last=None):
+        """What agy keeps in its home about folders: where each conversation
+        began, and the one each folder opened last. None = that file is broken."""
+        cache = self.home / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "conversation_metadata.json").write_text("not json" if began is None else json.dumps(
+            {"conversations": {sid: {"summary": {"ID": sid, "WorkspaceURIs": [Path(d).as_uri()]}}
+                               for sid, d in began.items()}}))
+        (cache / "last_conversations.json").write_text("not json" if last is None else json.dumps(
+            {str(d): sid for d, sid in last.items()}))
+
+    def continue_note(self, folder) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.continue_note(cell.build_plan(self.cfg, "agy", folder), folder)
         return out.getvalue()
 
     def test_sessions_come_from_the_clis_own_list(self):
@@ -1114,6 +1131,67 @@ class SharedHomeRuntimeTests(FakeHome):
         self.assertIn("no sessions in this folder yet", self.sessions())
         (self.home / "agy-list").write_text("203a6490 448.0 KB a new layout\n")    # rows cell cannot read
         self.assertIn("agy conversations list", self.sessions())
+
+    def test_sessions_are_sorted_by_folder_when_agy_recorded_it(self):
+        tests, login = "f485d273-7751-48fd-ab65-ba22f2d1c745", "203a6490-83d3-4018-9840-fe67e187fbc6"
+        self.add()
+        self.run_instance()
+        (self.home / "agy-list").write_text(AGY_LIST)
+        other = self.home / "work" / "other"
+        other.mkdir()
+        self.assertIn("one list for every folder", self.sessions(), "no record: cell cannot tell them apart")
+        self.agy_records(began={tests: self.proj, login: other}, last={self.proj: tests, other: login})
+        said = self.sessions()
+        rows = [ln for ln in said.splitlines() if ln.strip()[:1].isdigit()]
+        self.assertEqual([ln.split()[3] for ln in rows], ["f485d273", "a2730a51"],
+                         "this folder's, plus the one agy has no folder for")
+        self.assertNotIn("one list for every folder", said)
+        self.assertIn("1 more started in other folders: cell sessions --all", said)
+        rows = [ln for ln in self.sessions(all=True).splitlines() if ln.strip()[:1].isdigit()]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[2].endswith("Fix the login page  [~/work/other]"), rows[2])
+        self.agy_records(began={tests: self.proj, login: other}, last={self.proj: login})
+        rows = [ln for ln in self.sessions().splitlines() if ln.strip()[:1].isdigit()]
+        self.assertEqual(len(rows), 3, "one opened here by its ID belongs to this folder too")
+        self.agy_records()                                    # both records unreadable
+        said = self.sessions()
+        self.assertIn("one list for every folder", said)
+        self.assertEqual(len([ln for ln in said.splitlines() if ln.strip()[:1].isdigit()]), 3)
+
+    def test_continue_says_when_it_is_not_this_folders_conversation(self):
+        tests, login = "f485d273-7751-48fd-ab65-ba22f2d1c745", "203a6490-83d3-4018-9840-fe67e187fbc6"
+        self.add()
+        (self.home / "agy-list").write_text(AGY_LIST)
+        rt = cell.build_plan(self.cfg, "agy", self.proj)["rt"]
+        deep, other = self.proj / "src" / "deep", self.home / "work" / "other"
+        deep.mkdir(parents=True)
+        other.mkdir()
+        real = lambda d: Path(os.path.realpath(d))
+        self.assertIsNone(cell.continue_target(rt, self.proj), "agy kept no record")
+        self.assertEqual(self.continue_note(self.proj), "")
+        self.agy_records(began={}, last={self.proj: tests})
+        self.assertEqual(cell.continue_target(rt, self.proj), (tests, real(self.proj)))
+        self.assertEqual(self.continue_note(self.proj), "", "its own conversation: nothing to say")
+        self.assertEqual(cell.continue_target(rt, deep), (tests, real(self.proj)), "the nearest parent's")
+        said = self.continue_note(deep)
+        self.assertIn("no agy conversation of its own", said)
+        self.assertIn(os.path.join("work", "proj") + " (f485d273)", said)
+        self.assertIn("A new one here: cell agy", said)
+        self.assertEqual(cell.continue_target(rt, other), ("", None))
+        self.assertIn("-c starts a new one", self.continue_note(other))
+        self.agy_records(began={}, last={self.proj: tests, deep: login})
+        self.assertEqual(cell.continue_target(rt, deep), (login, real(deep)), "its own wins over a parent's")
+        self.assertEqual(self.continue_note(deep), "")
+        self.agy_records(began={}, last={self.proj: "0" * 8 + tests[8:]})
+        self.assertEqual(self.continue_note(deep), "", "the record names a deleted one: cell does not guess")
+        out = io.StringIO()
+        self.agy_records(began={}, last={self.proj: tests})
+        os.chdir(deep)
+        with contextlib.redirect_stdout(out):
+            cell.cmd_show(Namespace(name="agy", api_key=None, resume=None, prompt=None, cont=True, model=None,
+                                    extra=None), self.cfg)
+        self.assertIn("--continue", out.getvalue())
+        self.assertIn("-c continues the one from", out.getvalue())
 
 
 if __name__ == "__main__":

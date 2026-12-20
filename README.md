@@ -289,9 +289,9 @@ cell add agy --runtime antigravity --login
 cd my-project
 cell agy                                 # first time: agy opens the Google sign-in, once for all projects
 cell agy -p "explain this codebase"
-cell agy -c                              # continue the latest conversation
-cell sessions                            # agy's conversations, newest first
-cell agy -r 3f2a9c1e                     # open one by its short id
+cell agy -c                              # continue this folder's latest conversation
+cell sessions                            # this folder's conversations, newest first (--all: every folder)
+cell agy -r 3f2a9c1e                     # open one by its short id, from any folder
 cell edit agy --model MODEL              # optional: without it agy keeps your /model choice
 cell edit agy --permissions plan         # plan, accept-edits, auto, or bypass (never asks)
 ```
@@ -303,10 +303,17 @@ What differs from an isolated runtime:
 - A persona is copied to `.agents/rules/cell-agy.md` in the project (agy reads
   its rules from there), refreshed on every run and kept out of git. A file of
   that name that cell did not write is left alone.
-- `cell sessions` shows agy's own list (`agy conversations list`): one list
-  for every folder, because agy does not say where a conversation began.
-  `cell agy -r` without an ID is refused with the commands that work: agy
-  resumes by ID only and has no picker flag.
+- Conversations are kept per folder, by agy itself. `cell agy -c` continues
+  this folder's latest one. A folder that has none continues the one of the
+  nearest folder above it (cell says so before it opens), and when there is
+  none there either, a new one starts.
+- `cell sessions` shows agy's own list (`agy conversations list`), cut down to
+  this folder with the help of the folder records in agy's home;
+  `cell sessions --all` shows every conversation with its folder. Without
+  those records it is one list for every folder.
+- `cell agy -r ID` opens a conversation from any folder, and it then counts as
+  that folder's latest. `cell agy -r` without an ID is refused with the
+  commands that work: agy resumes by ID only and has no picker flag.
 - A Gemini API key instead of the subscription: `cell add agk --runtime antigravity`
   then `cell keys set google`. cell passes the setting agy needs to use the key.
 - `cell doctor` asks agy whether it is signed in.

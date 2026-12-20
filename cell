@@ -51,6 +51,7 @@ import select
 import shlex
 import struct
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -58,7 +59,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
 
 class CellError(Exception):
@@ -130,6 +131,10 @@ def templates_dir() -> Path:
 #   sessions_cmd  the CLI's own command that lists its conversations
 #   sessions_args its arguments for the whole list, which `cell sessions` reads
 #                 (rows that start with a conversation ID: ID … DATE TIME STATUS TITLE)
+#   sessions_folders   file in `home` where the CLI records each conversation's folder
+#                 ({"conversations": {ID: {"summary": {"WorkspaceURIs": ["file:///…"]}}}})
+#   sessions_last      file in `home` naming the conversation its continue flag reopens,
+#                 per folder ({"/folder": ID}); a folder without one gets its nearest parent's
 DEFAULT_RUNTIMES = {
     "claude": {
         "binary": "claude",
@@ -189,6 +194,8 @@ DEFAULT_RUNTIMES = {
         "login_check": ["login", "--status"],
         "sessions_cmd": "agy conversations list",
         "sessions_args": ["conversations", "list", "--sort", "age", "--limit", "0"],
+        "sessions_folders": "antigravity-cli/cache/conversation_metadata.json",
+        "sessions_last": "antigravity-cli/cache/last_conversations.json",
         "install_unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         "install_windows": "irm https://antigravity.google/cli/install.ps1 | iex",
     },
@@ -1197,7 +1204,8 @@ def cmd_plugins(args, cfg):
 # Sessions: what each runtime keeps in its env dir
 #   claude: projects/<cwd slug>/<uuid>.jsonl (titles: custom-title, ai-title)
 #   kimi:   sessions/<wd_…>/session_<uuid>/state.json (title, lastPrompt, cwd)
-#   cli:    nothing in the env dir: a shared-home CLI is asked for its own list
+#   cli:    nothing in the env dir: a shared-home CLI is asked for its own list;
+#           the folder of each conversation comes from the records in its home
 # --------------------------------------------------------------------------
 
 _CLI_SESSION_ROW = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+.*?"
@@ -1232,6 +1240,79 @@ def cli_sessions(rt: dict):
         return None                              # there are rows, in a shape this version does not know
     out.sort(key=lambda s: (s["mtime"], s["order"]), reverse=True)
     return out
+
+
+def _home_json(rt: dict, field: str):
+    """A JSON record a shared-home CLI keeps in its home, as a dict. None =
+    the runtime names no such file, or it is missing or not readable."""
+    rel, home = rt.get(field), rt.get("home")
+    if not rel or not home:
+        return None
+    try:
+        data = json.loads((Path(str(home)).expanduser() / str(rel)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _uri_folder(uri) -> str:
+    """file:///home/me/app -> /home/me/app ('' for anything else)."""
+    if not isinstance(uri, str) or not uri.startswith("file://"):
+        return ""
+    return urllib.request.url2pathname(urllib.parse.urlparse(uri).path)
+
+
+def cli_session_folders(rt: dict):
+    """{conversation id: [folders]} from the CLI's own records: where each one
+    began, then every folder that opened it last. None = no record to read."""
+    meta, last = _home_json(rt, "sessions_folders"), _home_json(rt, "sessions_last")
+    if meta is None and last is None:
+        return None
+    out = {}
+    convs = (meta or {}).get("conversations")
+    for sid, c in (convs.items() if isinstance(convs, dict) else ()):
+        summary = c.get("summary") if isinstance(c, dict) else None
+        uris = summary.get("WorkspaceURIs") if isinstance(summary, dict) else None
+        for folder in filter(None, map(_uri_folder, uris if isinstance(uris, list) else ())):
+            out.setdefault(sid, []).append(folder)
+    for folder, sid in (last or {}).items():
+        if isinstance(sid, str) and sid and folder not in out.setdefault(sid, []):
+            out[sid].append(folder)
+    return out
+
+
+def continue_target(rt: dict, cwd: Path):
+    """What the CLI's continue flag reopens from cwd, by its own record:
+    (conversation id, the folder it is kept under). A folder with none of its
+    own gets its nearest parent's. ("", None) = nothing to continue; None =
+    no record to read."""
+    last = _home_json(rt, "sessions_last")
+    if last is None:
+        return None
+    kept = {os.path.realpath(k): v for k, v in last.items() if isinstance(v, str) and v}
+    here = Path(os.path.realpath(cwd))
+    for d in (here, *here.parents):
+        if str(d) in kept:
+            return kept[str(d)], d
+    return "", None
+
+
+def continue_note(plan, cwd: Path):
+    """-c on a CLI with one shared home: say so when the conversation it is
+    about to open is not this folder's own, or when there is none."""
+    rt, name = plan["rt"], plan["name"]
+    target = continue_target(rt, cwd)
+    if target is None:
+        return
+    sid, folder = target
+    if not sid:
+        note(f"no {rt['binary']} conversation in this folder or the ones above it, so -c starts a new one. "
+             f"The others: cell sessions --all")
+    elif not _same_dir(folder, cwd):
+        if not any(r["id"] == sid for r in cli_sessions(rt) or []):
+            return                               # its record names one that is gone: no telling what opens
+        note(f"this folder has no {rt['binary']} conversation of its own, so -c continues the one from "
+             f"{_tilde(folder)} ({short_id(sid)}). A new one here: {run_hint(name)}")
 
 
 def _session_layout(inst, runtimes):
@@ -1290,11 +1371,18 @@ def list_sessions(inst, runtimes, cwd: Path):
                         "here": _same_dir(data.get("cwd") or "", cwd), "layout": layout,
                         "title": data.get("title") or "", "last": data.get("lastPrompt") or "",
                         "cwd": data.get("cwd") or ""})
-    elif layout == "cli":                    # one list for every folder: the CLI does not say where each began
-        rows = cli_sessions(runtimes.get(inst["runtime"]) or {})
+    elif layout == "cli":                    # the CLI's own list; folders from its records, when it keeps any
+        rt = runtimes.get(inst["runtime"]) or {}
+        rows = cli_sessions(rt)
         if rows is None:
             return None
-        return [{**r, "path": None, "here": True, "layout": layout} for r in rows]
+        folders = cli_session_folders(rt)
+        for r in rows:
+            dirs = (folders or {}).get(r["id"]) or []
+            out.append({**r, "path": None, "layout": layout, "cwd": dirs[0] if dirs else "",
+                        "here": not dirs or any(_same_dir(d, cwd) for d in dirs),   # no folder known: show it
+                        "any_folder": folders is None})
+        return out
     else:
         return None
     out.sort(key=lambda s: s["mtime"], reverse=True)
@@ -1420,7 +1508,7 @@ def check_resume(plan, resume):
         ids = "   (ids: cell sessions)" if rt.get("sessions_args") else \
             f"   (ids: {rt['sessions_cmd']})" if rt.get("sessions_cmd") else ""
         raise CellError(f"{rt['binary']} resumes by conversation ID only, it has no picker to open.\n"
-                        f"  latest conversation:  {run_hint(plan['name'])} -c\n"
+                        f"  this folder's latest: {run_hint(plan['name'])} -c\n"
                         f"  a given one:          {run_hint(plan['name'])} -r ID{ids}\n"
                         f"  or start it ({run_hint(plan['name'])}) and type /resume")
 
@@ -1793,6 +1881,8 @@ def cmd_show(args, cfg):
     resume = resolve_session(plan, cfg, args.resume)
     cmd, env = launch_command(plan, args.prompt, resume, args.cont, args.model, args.extra)
     _print_plan(plan, cmd, env)
+    if args.cont and plan["rt"].get("continue_flag"):
+        continue_note(plan, Path.cwd())
     if plan["rt"].get("config") == "claude":
         existing = load_settings(plan["env_dir"]) if plan["env_dir"].exists() else {}
         new, _ = planned_settings(plan, cfg, existing, read_meta(plan["env_dir"]))
@@ -1832,6 +1922,8 @@ def cmd_run(args, cfg):
         note(f"runtime '{plan['runtime']}' has no continue flag configured; ignoring --continue")
     check_resume(plan, args.resume)
     resume = resolve_session(plan, cfg, args.resume)
+    if args.cont and plan["rt"].get("continue_flag"):
+        continue_note(plan, cwd)
     fresh, copied = write_instance(plan, cfg, cwd)
     ensure_plugins(plan, cfg)
     cmd, env = launch_command(plan, prompt, resume, args.cont, args.model, extra)
@@ -2567,16 +2659,19 @@ def cmd_sessions(args, cfg):
         if not sessions:
             continue
         print(f"{inst['name']} ({inst['runtime']})"
-              + ("   one list for every folder" if sessions[0]["layout"] == "cli" else ""))
+              + ("   one list for every folder" if sessions[0].get("any_folder") else ""))
         for s in sessions[:args.limit]:
             rows.append((inst["name"], s["id"]))
             if s["here"]:
                 here_rows.append(rows[-1])
             when = datetime.datetime.fromtimestamp(s["mtime"]).strftime("%Y-%m-%d %H:%M")
             head = f"  {len(rows):>3}  {when}  {short_id(s['id'])}  "
-            text = session_title(s) + ("" if s["here"] else "  [other folder]")
+            tag = "" if s["here"] else f"[{_tilde(s['cwd'])}]" if s.get("cwd") else "[other folder]"
             room = max(20, width - len(head) - 1)
-            print(head + (text if len(text) <= room else text[:room - 1] + "…"))
+            if len(tag) > room // 2:             # a long path keeps its end: the part that names the project
+                tag = "[…" + tag[2 - room // 2:]
+            text, keep = session_title(s), room - (len(tag) + 2 if tag else 0)
+            print(head + (text if len(text) <= keep else text[:keep - 1] + "…") + (f"  {tag}" if tag else ""))
         if len(sessions) > args.limit:
             print(f"       … {len(sessions) - args.limit} older: cell sessions {inst['name']} -n {len(sessions)}")
     if hidden and not args.all:
