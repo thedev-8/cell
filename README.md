@@ -20,7 +20,11 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 | Git | Env dirs get committed (they hold your logins) | Added to `.git/info/exclude` automatically, from any subfolder or worktree; `doctor` flags leaks |
 | Health check | — | `cell doctor` |
 | Voice input | — | `cell voice`: speak prompts, transcribe voice notes, local Whisper or any speech API |
-| Using the desktop | — | `cell arm`: the agent takes a screenshot, clicks, types and opens apps on your X11 desktop; nothing to install |
+| Using the desktop | — | `cell arm`: the agent takes a screenshot, clicks, types and opens apps on your desktop (Linux X11, macOS, Windows); nothing to install |
+| MCP servers | — | `cell mcp`: one list for every agent, written into each claude env and into antigravity; servers you added yourself stay |
+| What did it cost | — | `cell usage`: real token counts from the session logs per blueprint, model and day, their value at API list prices, live quota |
+| Out of quota | — | `--fallback NAME`: a one-shot run retries on another blueprint by itself; a chat offers to carry on there (`cell switch`) |
+| A page instead of commands | — | `cell ui`: a dashboard on 127.0.0.1, opened by a link that holds a key; API keys never reach the page |
 | Migrate from helo | — | `cell import` reads your helo config and `.helo.toml` instances |
 | Your projects' API keys | — | `cell vault`: every key stored once as `provider/api`; `use` writes a project's `.env` and git-ignores it |
 | Find an old conversation | — | `cell sessions --find WORDS`: full-text search over every project's sessions; a `/recall` skill lets the agent look things up itself |
@@ -36,9 +40,18 @@ chmod +x ~/bin/cell
 cell init
 ```
 
-Or clone this repo and copy the single `cell` file. Update later by re-running the same `curl` line.
+Or clone this repo and copy the single `cell` file. Update later with `cell update`.
 
-Requires Python 3.11+ (for `tomllib`). No other dependencies, ever.
+macOS: the same three lines. Windows, in PowerShell (one line; it puts `cell`
+and a small `cell.cmd` launcher into `%USERPROFILE%\bin` and adds that folder
+to your PATH):
+
+```powershell
+$d="$HOME\bin"; mkdir $d -Force >$null; iwr https://raw.githubusercontent.com/thedev-8/cell/main/cell -OutFile "$d\cell"; Set-Content "$d\cell.cmd" '@py -3 "%~dp0cell" %*' -Encoding ascii; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(";$p;" -notlike "*;$d;*"){[Environment]::SetEnvironmentVariable('Path',"$p;$d",'User')}; "cell is in $d. Open a new terminal and run: cell init"
+```
+
+Requires Python 3.11+ (for `tomllib`; on Windows the python.org installer,
+which brings the `py` launcher). No other dependencies, ever.
 
 ## Quick start
 
@@ -55,6 +68,11 @@ cell add kimicode --runtime kimi --provider kimi --model kimi-code/k3 --login
 
 # Google Antigravity CLI (agy) with a Google AI subscription
 cell add agy --runtime antigravity --login
+
+# OpenAI Codex, Google Gemini CLI, opencode: built in as well
+cell add cx --runtime codex --login       # ChatGPT login (or: cell keys set openai)
+cell add gem --runtime gemini --login     # Google login (or: cell keys set google)
+cell add oc --runtime opencode --login
 
 cd my-project
 cell show glm                           # dry-run: what will happen, secrets masked
@@ -140,8 +158,8 @@ endpoints taken from each vendor's own Claude Code guide:
 | `qwen` | `https://coding-intl.dashscope.aliyuncs.com/apps/anthropic` | `DASHSCOPE_API_KEY` |
 | `ollama` | `http://localhost:11434` (no key) | — |
 | `kimi` | — (login inside the `kimi` runtime) | — |
-| `google` | — (login inside the `antigravity` runtime, or a Gemini API key there) | `GEMINI_API_KEY` |
-| `openai` | — (no Anthropic-compatible endpoint; use a proxy or the `kimi` runtime) | `OPENAI_API_KEY` |
+| `google` | — (login inside the `antigravity` or `gemini` runtime, or a Gemini API key there) | `GEMINI_API_KEY` |
+| `openai` | — (the `codex` runtime: ChatGPT login or key; also `kimi`, or a proxy) | `OPENAI_API_KEY` |
 
 Anything else is one command:
 
@@ -176,14 +194,19 @@ cell                        interactive menu: run, resume, continue, sessions, s
 cell init                   first-time setup
 cell add <n> [--runtime R] [--provider P] [--model M] [--login | --api-key K | --api-key-env VAR]
                             [--persona T|FILE] [--permissions bypass|accept-edits|plan|auto|default]
-                            (missing flags are asked for in a terminal, or defaulted)
+                            [--fallback NAME]   (missing flags are asked for in a terminal, or defaulted)
 cell edit <n> [same flags; '' clears] [--no-hooks [EVENT...]] [--hooks [EVENT...]]
                             (no flags: shows the blueprint and what you can change)
 cell list | ls
 cell remove | rm <n>
 cell <n> [run options]      short for: cell run <n>
-cell run [n] [-r [ID] | -c] [-p prompt] [--voice] [--model M] [--api-key K] [-- extra args]
+cell run [n] [-r [ID] | -c] [-p prompt] [--voice] [--model M] [--api-key K] [--fallback NAME] [-- extra args]
                             no name: the blueprint with an env dir here, else asks
+cell switch <n> [--from NAME] [--show]
+                            carry on here with another blueprint: it gets the end of the last conversation
+cell mcp [add|enable|disable|remove|sync]   MCP servers for every agent, kept in one list
+cell usage [--days N] [--json]       tokens and sessions really used, their API value, live quota
+cell ui [--port 4420] [--no-open]    the dashboard in your browser (this machine only)
 cell show [n] [...]         dry-run of `run`: files, env, command, secrets masked
 cell status                 config path, runtimes, instances here
 cell doctor                 health check: config, runtimes, keys, instances, git
@@ -214,6 +237,123 @@ cell import [dir] [--config helo.toml] [--recursive] [--force] [--dry-run]
 `keys`, `provider`, `runtime`, `hooks`, `templates` and `vault` list by default;
 `cell voice` alone shows the voice setup, `cell arm` alone the arm's. A
 mistyped name gets a "did you mean" with the valid choices.
+
+## Built-in CLIs
+
+| runtime | CLI | its home | sign-in |
+|---|---|---|---|
+| `claude` | Claude Code | private per env dir (`CLAUDE_CONFIG_DIR`) | subscription login, or any provider key |
+| `codex` | OpenAI Codex | private per env dir (`CODEX_HOME`) | ChatGPT login, or an OpenAI key |
+| `gemini` | Google Gemini CLI | private per env dir (`GEMINI_CLI_HOME`) | Google login, or a Gemini key |
+| `kimi` | Kimi Code | private per env dir (`KIMI_CODE_HOME`) | Kimi login, or a catalog key |
+| `antigravity` | Google Antigravity (`agy`) | one home for every project | Google login, or a Gemini key |
+| `opencode` | opencode | one home for every project | its own (`opencode auth`) |
+
+`cell runtime install NAME` runs the vendor's installer after showing it.
+codex, gemini, antigravity and opencode use the model you pick inside them
+unless the blueprint names one. Each CLI gets the flags it really takes: a
+one-shot prompt is `claude -p`, `codex exec`, `opencode run`; "continue" is
+`--continue`, `codex resume --last`, `gemini --resume latest`. A CLI with one
+shared home (antigravity, opencode) cannot be isolated per project: cell
+launches it and says so in `cell show`. opencode reads its rules from the
+project's own `AGENTS.md`, so a blueprint persona is not applied to it.
+
+## MCP servers
+
+One list for all your agents, in your config (`[mcp.NAME]`):
+
+```bash
+cell mcp add files npx -y @modelcontextprotocol/server-filesystem ~/work
+cell mcp add github --env GITHUB_TOKEN=… npx -y @modelcontextprotocol/server-github
+cell mcp add docs https://example.com/mcp --header "Authorization=Bearer …"
+cell mcp                      # the list; secret values are always masked
+cell mcp disable github       # keep it, give it to no agent      (enable: back on)
+cell mcp remove github
+cell mcp sync                 # update every env dir on this machine right now
+```
+
+The servers that are on are written where each CLI reads them, every time
+`cell run` starts an agent:
+
+- **claude**: `mcpServers` in the env dir's `.claude.json`. cell changes and
+  removes only the names it wrote itself (kept in the env's `.cell.toml`). A
+  server you added inside Claude Code stays exactly as it is, also when it
+  has the same name as one of cell's: cell then says so and leaves yours.
+- **antigravity**: `mcp_config.json` in cell's own plugin
+  (`~/.gemini/config/plugins/cell/`), in the plugin's form: `command`, `args`
+  and `env` for a local server, `url` and `headers` for a streamable-HTTP one.
+
+Values of `--env` and `--header` live in the owner-only config and in those
+two owner-only files, nowhere else.
+
+## Usage and quota
+
+```bash
+cell usage                    # the last 7 days
+cell usage --days 30 --json
+```
+
+Token counts come from the session logs Claude Code keeps in every env dir:
+each answer once (an answer is logged several times, and again in a resumed
+session), with input, output, cache-read and cache-write tokens, per
+blueprint, per model and per day. Sub-agents count towards their session.
+
+"API value" prices those tokens at the public API list prices, in USD: what
+the same work would cost on the API. It is an estimate of value, not a bill;
+a subscription is charged differently, and Claude Code's small background
+calls are not in the logs. A model cell has no list price for is counted in
+tokens and left out of the value, with a `+` on the total: nothing is
+guessed. Add a price yourself:
+
+```toml
+[usage.prices."glm-5.3"]
+input = 0.6          # USD per million tokens
+output = 2.2         # cache_read and cache_write default to the input price
+```
+
+When `agy` is installed, its live quota (`agy usage`) is shown underneath.
+
+## Rate-limit fallback
+
+```bash
+cell edit max --fallback glm          # glm takes over when max runs out
+cell max -p "summarise this repo"     # one-shot: retried on glm by itself
+cell max -p "…" --fallback ''         # not this time
+cell switch glm                       # hand a chat over yourself; --show prints the handover
+```
+
+- **One-shot (`-p`)**: the run's stdout is held back until it ends. If it
+  exits non-zero and what it printed is a rate-limit, quota or 429 error, the
+  same prompt (and the same piped input) goes to the fallback, then to that
+  one's fallback. stdout gets only the answer that worked; what failed is on
+  stderr. Any other failure is passed through untouched.
+- **A chat**: with a fallback set, cell stays behind the session (claude
+  runtime). When its log ends on a rate-limit error, cell asks whether to
+  carry on with the fallback, which then opens with the end of the
+  conversation: your requests and the agent's answers, key-looking text
+  blanked, tool output left out. `cell switch NAME` does the same any time,
+  from a claude or an antigravity conversation.
+
+## Dashboard
+
+```bash
+cell ui                       # serves on 127.0.0.1:4420 and opens your browser
+cell ui --no-open --port 4421
+```
+
+Five pages over the same functions the commands use: overview (status,
+doctor, update check), blueprints (list, add, edit, delete, dry-run plan),
+MCP servers (add, switch on and off, remove, sync), usage and quota, and
+sessions (newest, full-text search).
+
+It is built to stay yours: the socket listens on `127.0.0.1` only; every
+request must name that address as its Host; the link the command prints
+holds a random key, and nothing is served without the cookie it sets, so
+another user of the same machine gets nothing; a change also needs the
+page's own Origin and a per-run token. The page loads nothing from the
+network. API keys are never sent to it (masked only), and it has no field
+for one: `cell keys set` stays in the terminal. On a server without a
+desktop, `cell ui` prints the `ssh -L` line to reach it from your computer.
 
 ## Key vault
 
@@ -254,8 +394,10 @@ can read them. `cell doctor` checks the permissions.
 Each runtime knows one environment variable that relocates its home directory:
 
 - `claude` → `CLAUDE_CONFIG_DIR`
+- `codex` → `CODEX_HOME`
+- `gemini` → `GEMINI_CLI_HOME` (it makes its `.gemini` home inside that folder)
 - `kimi` → `KIMI_CODE_HOME`
-- `antigravity` → none: see [A CLI with one home](#a-cli-with-one-home-antigravity)
+- `antigravity`, `opencode` → none: see [A CLI with one home](#a-cli-with-one-home-antigravity)
 
 `cell run max` creates `.claude-env-max/` in the current project, merges
 cell-managed keys into `settings.json` (`env`, `model`, `permissions`,
@@ -545,7 +687,14 @@ What keeps it safe to leave on:
 - Screenshots live in `~/.cache/cell/arm/` (owner-only, the last 20), never
   in a project. Apps the arm starts do not inherit the agent's API keys.
 
-It drives Linux X11 desktops through `libX11` and `libXtst`, which a desktop
+On macOS it uses CoreGraphics, `screencapture` and `osascript` (allow your
+terminal app under System Settings › Privacy & Security, in both Screen
+Recording and Accessibility; shortcuts use `cmd` where Linux and Windows use
+`ctrl`). On Windows it uses `user32` and `gdi32`. Both are plain `ctypes`:
+still nothing to install. A Wayland login cannot be driven by any program;
+`cell arm` explains how to pick the Xorg session instead.
+
+On Linux it drives X11 desktops through `libX11` and `libXtst`, which a desktop
 already has; cell itself stays one stdlib-only file. Wayland does not let a
 program see the screen or move the pointer, so there the arm says so and
 stops. An agent started outside the desktop session (a service) has no

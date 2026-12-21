@@ -1766,3 +1766,813 @@ class UpdateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ==========================================================================
+# 2.12: built-in CLIs, MCP servers, usage, rate-limit fallback, platforms, dashboard
+# ==========================================================================
+
+FAKE_QUOTA_AGY = r'''#!/usr/bin/env python3
+import sys
+if sys.argv[1:2] == ["usage"]:
+    sys.stdout.write("\x1b[2K\r\u280b Loading\r\u2819 Loading\r          \rGemini Models\tWeekly Limit Remaining\t87%\t2026-12-27T22:23:30Z\n"
+                     "Gemini Models\tFive Hour Limit Remaining\t18%\t\n")
+'''
+
+FAKE_LIMIT_CLAUDE = r'''#!/usr/bin/env python3
+import os, sys
+env = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", ""))
+piped = "" if sys.stdin.isatty() else sys.stdin.read()
+if env.endswith("-max"):
+    print('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"rate limit"}}')
+    sys.exit(1)
+if env.endswith("-broken"):
+    print("some other failure")
+    sys.exit(3)
+print(f"answer from {env}: {sys.argv[1:]} stdin={piped!r}")
+'''
+
+
+def days_ago(n: float) -> str:
+    import datetime
+    t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=n)
+    return t.isoformat().replace("+00:00", "Z")
+
+
+def answer(mid, model, when, rid="req_1", text="ok", **usage):
+    return jl({"type": "assistant", "requestId": rid, "timestamp": when,
+               "message": {"id": mid, "model": model, "usage": usage, "content": [{"type": "text", "text": text}]}})
+
+
+def blueprint_args(name, **over):
+    fields = dict(name=name, runtime="claude", provider=None, model=None, api_key=None, api_key_env=None, login=True,
+                  persona=None, permissions=None, force=False)
+    fields.update(over)
+    return Namespace(**fields)
+
+
+def quiet(fn, *args):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        res = fn(*args)
+    return res, out.getvalue()
+
+
+class BuiltInRuntimeTests(FakeHome):
+    """codex, gemini and opencode come with cell: each with the flags its own CLI takes."""
+
+    def setUp(self):
+        super().setUp()
+        for var in ("OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"):
+            self.saved[var] = os.environ.pop(var, None)
+        self.proj = self.home / "work" / "proj"
+        self.proj.mkdir(parents=True)
+        os.chdir(self.proj)
+
+    def add(self, name, **over):
+        quiet(cell.cmd_add, blueprint_args(name, **over), self.cfg)
+        return self.cfg["blueprints"][name]
+
+    def test_all_six_clis_are_built_in_with_an_installer(self):
+        runtimes = cell.get_runtimes({})
+        for name in ("claude", "kimi", "antigravity", "codex", "gemini", "opencode"):
+            self.assertIn(name, runtimes)
+            self.assertTrue(runtimes[name]["install_unix"] and runtimes[name]["install_windows"], name)
+
+    def test_codex_one_shot_is_a_subcommand_with_the_flags_after_it(self):
+        bp = self.add("cx", runtime="codex")
+        self.assertEqual((bp["provider"], bp["model"], bp["auth"]), ("openai", "", "login"),
+                         "openai is its provider, and the model is left to codex: no stale default is pinned")
+        plan = cell.build_plan(self.cfg, "cx", self.proj)
+        cmd, env = cell.launch_command(plan)
+        self.assertEqual(cmd, ["codex"])
+        self.assertEqual(env["CODEX_HOME"], str(self.proj / ".codex-env-cx"), "a private home for this folder")
+        self.assertEqual(cell.launch_command(plan, prompt="hi")[0], ["codex", "exec", "hi"])
+        self.assertEqual(cell.launch_command(plan, prompt="hi", model="some-model")[0],
+                         ["codex", "exec", "--model", "some-model", "hi"])
+        self.assertEqual(cell.launch_command(plan, cont=True)[0], ["codex", "resume", "--last"])
+        self.assertEqual(cell.launch_command(plan, resume="3f2a9c1e", model="m")[0], ["codex", "resume", "3f2a9c1e", "--model", "m"])
+        self.assertEqual(cell.launch_command(plan, prompt="go on", cont=True)[0], ["codex", "exec", "resume", "--last", "go on"],
+                         "exec comes first, the session to continue next, the prompt last")
+        self.cfg["blueprints"]["cx"]["permissions"] = "accept-edits"
+        cmd, _ = cell.launch_command(cell.build_plan(self.cfg, "cx", self.proj), prompt="hi")
+        self.assertEqual(cmd, ["codex", "exec", "--sandbox", "workspace-write", "hi"], "a flag may be two arguments")
+        self.cfg["blueprints"]["cx"]["permissions"] = "bypass"
+        self.assertEqual(cell.launch_command(cell.build_plan(self.cfg, "cx", self.proj))[0],
+                         ["codex", "--dangerously-bypass-approvals-and-sandbox"])
+        _, env = cell.launch_command(cell.build_plan(self.cfg, "cx", self.proj, api_key_flag="not-a-real-key"))
+        self.assertEqual((env["OPENAI_API_KEY"], env["CODEX_API_KEY"]), ("not-a-real-key", "not-a-real-key"))
+
+    def test_openai_alone_means_codex_and_codex_takes_no_other_provider(self):
+        self.add("o", runtime=None, provider="openai")
+        self.assertEqual(self.cfg["blueprints"]["o"]["runtime"], "codex")
+        with self.assertRaises(cell.CellError) as wrong:
+            self.add("bad", runtime="codex", provider="anthropic")
+        self.assertIn("only works with provider openai", str(wrong.exception))
+
+    def test_gemini_gets_a_private_home_and_its_persona_inside_it(self):
+        self.add("gem", runtime="gemini", persona="coding", permissions="plan")
+        plan = cell.build_plan(self.cfg, "gem", self.proj)
+        cell.write_instance(plan, self.cfg, self.proj)
+        env_dir = self.proj / ".gemini-env-gem"
+        self.assertIn("senior software engineer", (env_dir / ".gemini" / "GEMINI.md").read_text(),
+                      "gemini makes its .gemini home inside GEMINI_CLI_HOME: the persona goes there")
+        cmd, env = cell.launch_command(plan, cont=True)
+        self.assertEqual(cmd, ["gemini", "--resume", "latest", "--approval-mode=plan"])
+        self.assertEqual(env["GEMINI_CLI_HOME"], str(env_dir))
+        self.assertEqual(cell.launch_command(plan, prompt="hi", model="m")[0],
+                         ["gemini", "--model", "m", "--approval-mode=plan", "-p", "hi"])
+        self.assertNotIn("global_dir", cell.DEFAULT_RUNTIMES["gemini"], "~/.gemini is antigravity's home too")
+        with self.assertRaises(cell.CellError):
+            cell.cmd_clean(Namespace(global_runtime="gemini", name=None, yes=True), self.cfg)
+
+    def test_opencode_shares_one_home_and_takes_a_model_only_with_run(self):
+        self.add("oc", runtime="opencode", permissions="bypass")
+        plan = cell.build_plan(self.cfg, "oc", self.proj)
+        self.assertTrue(cell.shared_home(plan["rt"]))
+        cmd, env = cell.launch_command(plan, model="anthropic/some-model")
+        self.assertEqual(cmd, ["opencode", "--auto"], "its interactive mode has no model flag")
+        self.assertNotIn("", env)
+        self.assertEqual(cell.launch_command(plan, prompt="hi", model="anthropic/some-model")[0],
+                         ["opencode", "run", "--model", "anthropic/some-model", "--auto", "hi"])
+        self.assertEqual(cell.launch_command(plan, cont=True)[0], ["opencode", "--continue", "--auto"])
+        with self.assertRaises(cell.CellError):
+            cell.check_resume(plan, True)                    # --session takes an ID
+        self.cfg["blueprints"]["oc"]["persona"] = "coding"
+        warned = cell.build_plan(self.cfg, "oc", self.proj)["warnings"]
+        self.assertTrue(any("persona is not applied" in w for w in warned), "a persona nobody would read is said out loud")
+
+
+class McpTests(FakeHome):
+    """One list of MCP servers, written into claude envs and antigravity's plugin."""
+
+    SECRETS = ("not-a-real-token-123456", "not-a-real-bearer-abcdef")
+
+    def setUp(self):
+        super().setUp()
+        agy = self.tmp / "bin" / "agy"
+        agy.write_text(FAKE_QUOTA_AGY)
+        agy.chmod(0o755)
+        cell.mcp_add(self.cfg, "files", "npx", ["-y", "some-files-server", "/work"])
+        cell.mcp_add(self.cfg, "github", "npx", ["-y", "some-github-server"], env={"GITHUB_TOKEN": self.SECRETS[0]})
+        cell.mcp_add(self.cfg, "docs", "https://mcp.invalid/mcp", headers={"Authorization": f"Bearer {self.SECRETS[1]}"},
+                     enabled=False)
+
+    def test_servers_live_in_the_owner_only_config_and_are_shown_masked(self):
+        saved = cell.load_config()["mcp"]
+        self.assertEqual(saved["files"], {"command": "npx", "args": ["-y", "some-files-server", "/work"], "enabled": True})
+        self.assertEqual(saved["docs"]["url"], "https://mcp.invalid/mcp")
+        self.assertEqual(stat.S_IMODE((self.cfgdir / "config.toml").stat().st_mode), 0o600)
+        _, listing = quiet(cell.cmd_mcp, Namespace(action="list", names=[], tail=[], json=False), self.cfg)
+        _, as_json = quiet(cell.cmd_mcp, Namespace(action="list", names=[], tail=[], json=True), self.cfg)
+        for text in (listing, as_json):
+            self.assertIn("GITHUB_TOKEN", text)
+            for secret in self.SECRETS:
+                self.assertNotIn(secret, text)
+        self.assertEqual(cell.mcp_public("github", saved["github"])["env"], {"GITHUB_TOKEN": cell.mask(self.SECRETS[0])})
+
+    def test_add_refuses_what_cannot_work(self):
+        for args, kwargs, says in ((("files", "x"), {}, "already exists"), (("bad name", "x"), {}, "letters, digits"),
+                                   (("f", "ftp://x"), {}, "http or https"), (("u", "https://x.invalid"), {"env": {"A": "b"}}, "--header"),
+                                   (("c", "cmd"), {"headers": {"A": "b"}}, "--env"), (("e", ""), {}, "command or URL")):
+            with self.assertRaises(cell.CellError) as err:
+                cell.mcp_add(self.cfg, *args, **kwargs)
+            self.assertIn(says, str(err.exception))
+        cell.mcp_add(self.cfg, "files", "other", force=True)
+        self.assertEqual(self.cfg["mcp"]["files"]["command"], "other")
+        with self.assertRaises(cell.CellError) as err:
+            cell.mcp_set_enabled(self.cfg, ["githb"], True)
+        self.assertIn("Did you mean 'github'", str(err.exception))
+
+    def test_command_line_keeps_a_servers_own_dashes(self):
+        self.assertEqual(cell.mcp_argv(["mcp", "add", "fs", "npx", "-y", "pkg", "--force"]),
+                         ["mcp", "add", "fs", "npx", "--", "-y", "pkg", "--force"], "after the command everything is the server's")
+        self.assertEqual(cell.mcp_argv(["mcp", "add", "-e", "K=v", "gh", "npx", "-y", "pkg"]),
+                         ["mcp", "--env=K=v", "add", "gh", "npx", "--", "-y", "pkg"])
+        self.assertEqual(cell.mcp_argv(["mcp", "add", "docs", "https://x.invalid/mcp", "--header", "A: b", "--disabled"]),
+                         ["mcp", "--header=A: b", "--disabled", "add", "docs", "https://x.invalid/mcp"], "a URL takes no arguments")
+        self.assertEqual(cell.mcp_argv(["mcp", "add", "--disabled", "x", "--", "cmd", "--flag"]),
+                         ["mcp", "--disabled", "add", "x", "--", "cmd", "--flag"])
+        self.assertEqual(cell.mcp_argv(["mcp", "list", "--json"]), ["mcp", "list", "--json"])
+        self.assertEqual(cell._mcp_headers(["Authorization: Bearer x", "X-A=1"]), {"Authorization": "Bearer x", "X-A": "1"})
+
+    def test_sync_writes_cells_servers_and_leaves_the_users_alone(self):
+        _proj, env = self.project()
+        state = env / ".claude.json"
+        mine = {"type": "stdio", "command": "my-own", "args": []}
+        users_files = {"type": "stdio", "command": "users-files", "args": []}
+        state.write_text(json.dumps({"numStartups": 3, "mcpServers": {"mine": mine, "files": users_files}}))
+        meta = cell.read_meta(env)
+        res = cell.sync_claude_mcp(env, self.cfg, meta)
+        data = json.loads(state.read_text())
+        self.assertEqual((res["added"], res["kept"], res["changed"]), (["github"], ["files"], True))
+        self.assertEqual(data["numStartups"], 3, "everything else claude keeps in that file stays")
+        self.assertEqual((data["mcpServers"]["mine"], data["mcpServers"]["files"]), (mine, users_files),
+                         "a server the user added inside claude is never replaced, not even one of the same name")
+        self.assertEqual(data["mcpServers"]["github"], {"type": "stdio", "command": "npx", "args": ["-y", "some-github-server"],
+                                                         "env": {"GITHUB_TOKEN": self.SECRETS[0]}})
+        self.assertNotIn("docs", data["mcpServers"], "a server that is off goes nowhere")
+        self.assertEqual(meta["managed_mcp"], ["github"])
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+        self.assertIn("leaves that one alone", " ".join(cell.mcp_report(res, quiet=True, name="max")))
+        cell.mcp_set_enabled(self.cfg, ["docs"], True)
+        cell.mcp_set_enabled(self.cfg, ["github"], False)
+        res = cell.sync_claude_mcp(env, self.cfg, meta)
+        servers = json.loads(state.read_text())["mcpServers"]
+        self.assertEqual((res["added"], res["removed"]), (["docs"], ["github"]))
+        self.assertEqual(servers["docs"], {"type": "http", "url": "https://mcp.invalid/mcp",
+                                           "headers": {"Authorization": f"Bearer {self.SECRETS[1]}"}})
+        self.assertEqual(sorted(servers), ["docs", "files", "mine"])
+        cell.mcp_remove(self.cfg, ["docs", "files", "github"])
+        cell.sync_claude_mcp(env, self.cfg, meta)
+        self.assertEqual(json.loads(state.read_text())["mcpServers"], {"mine": mine, "files": users_files})
+        self.assertNotIn("managed_mcp", meta)
+        self.assertFalse(cell.sync_claude_mcp(env, self.cfg, meta)["changed"], "nothing of cell's left: the file is not touched")
+
+    def test_a_file_cell_cannot_read_is_left_as_it_is(self):
+        _proj, env = self.project()
+        (env / ".claude.json").write_text("{ not json")
+        res = cell.sync_claude_mcp(env, self.cfg, {})
+        self.assertIn("not readable JSON", res["error"])
+        self.assertEqual((env / ".claude.json").read_text(), "{ not json")
+
+    def test_every_run_and_sync_bring_the_env_up_to_date(self):
+        proj, env = self.project()
+        os.chdir(proj)
+        plan = cell.build_plan(self.cfg, "max", proj)
+        quiet(cell.write_instance, plan, self.cfg, proj)
+        self.assertEqual(sorted(json.loads((env / ".claude.json").read_text())["mcpServers"]), ["files", "github"])
+        self.assertEqual(cell.read_meta(env)["managed_mcp"], ["files", "github"])
+        _, shown = quiet(cell._print_plan, plan, ["claude"], {}, True, self.cfg)
+        self.assertIn("mcp servers  files, github", shown)
+        cell.mcp_remove(self.cfg, ["files"])
+        out = cell.mcp_sync_all(self.cfg)
+        mine = [e for e in out["envs"] if e["path"] == str(env)]
+        self.assertEqual((mine[0]["removed"], out["servers"]), (["files"], ["github"]))
+        self.assertEqual(cell.read_meta(env)["managed_mcp"], ["github"])
+        code, said = quiet(cell.cmd_mcp, Namespace(action="sync", names=[], tail=[], json=False), self.cfg)
+        self.assertEqual(code, 0)
+        self.assertIn("claude env", said)
+
+    def test_antigravity_gets_them_in_cells_plugin(self):
+        rt = cell.get_runtimes(self.cfg)["antigravity"]
+        files = cell.cli_plugin_files(rt, "antigravity", self.cfg)
+        servers = json.loads(files["mcp_config.json"])["mcpServers"]
+        self.assertEqual(servers, {"files": {"command": "npx", "args": ["-y", "some-files-server", "/work"]},
+                                   "github": {"command": "npx", "args": ["-y", "some-github-server"],
+                                              "env": {"GITHUB_TOKEN": self.SECRETS[0]}}},
+                         "the plugin's form: a command or a url, no type field")
+        cell.mcp_set_enabled(self.cfg, ["docs"], True)
+        http = json.loads(cell.cli_plugin_files(rt, "antigravity", self.cfg)["mcp_config.json"])["mcpServers"]["docs"]
+        self.assertEqual(http, {"url": "https://mcp.invalid/mcp", "headers": {"Authorization": f"Bearer {self.SECRETS[1]}"}})
+        done = cell.sync_plugin_mcp(self.cfg)
+        plugin = self.home / ".gemini" / "config" / "plugins" / "cell"
+        self.assertEqual(done, [("antigravity", plugin)])
+        self.assertEqual(stat.S_IMODE((plugin / "mcp_config.json").stat().st_mode), 0o600, "it can hold a token")
+        cell.mcp_remove(self.cfg, ["docs", "files", "github"])
+        cell.sync_plugin_mcp(self.cfg)
+        self.assertFalse((plugin / "mcp_config.json").exists(), "no server left: no file left")
+        self.assertTrue((plugin / "plugin.json").is_file())
+
+
+class UsageTests(FakeHome):
+    """Tokens come from the session logs; a price only where one is known."""
+
+    def setUp(self):
+        super().setUp()
+        agy = self.tmp / "bin" / "agy"
+        agy.write_text(FAKE_QUOTA_AGY)
+        agy.chmod(0o755)
+        self.proj, self.env = self.project()
+        log_dir = self.env / "projects" / cell._claude_slug(self.proj)
+        sid = "11111111-2222-3333-4444-555555555555"
+        fable = dict(input_tokens=100, cache_read_input_tokens=10000, cache_creation_input_tokens=2000,
+                     cache_creation={"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 2000})
+        (log_dir / f"{sid}.jsonl").write_text(
+            user("hello") +
+            answer("msg_a", "claude-fable-5-2", days_ago(1), output_tokens=1, **fable) +        # first part of the answer
+            answer("msg_a", "claude-fable-5-2", days_ago(1), output_tokens=1000, **fable) +     # its final numbers
+            answer("msg_b", "glm-5.3", days_ago(2), rid="req_2", input_tokens=50, output_tokens=500) +
+            answer("msg_old", "claude-fable-5-2", days_ago(40), rid="req_3", input_tokens=7, output_tokens=7) +
+            jl({"type": "assistant", "isApiErrorMessage": True, "timestamp": days_ago(1),
+                "message": {"model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0},
+                            "content": [{"type": "text", "text": "API Error"}]}}))
+        sub = log_dir / sid / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-1.jsonl").write_text(
+            answer("msg_c", "claude-haiku-5-5", days_ago(1), rid="req_4", input_tokens=150000, output_tokens=1000))
+        resumed = "99999999-2222-3333-4444-555555555555"                       # a resumed session repeats msg_a
+        (log_dir / f"{resumed}.jsonl").write_text(answer("msg_a", "claude-fable-5-2", days_ago(1), output_tokens=1000, **fable))
+        self.envs = [{"name": "max", "runtime": "claude", "path": self.env}]
+
+    def test_each_answer_counts_once_with_its_final_numbers(self):
+        rep = cell.usage_report(self.cfg, 7, envs=self.envs)
+        t = rep["totals"]
+        self.assertEqual(t["answers"], 3, "the repeated answer, the 40-day-old one and the CLI's own error line are not counted")
+        self.assertEqual((t["input"], t["output"], t["cache_read"], t["cache_write"]), (150150, 2500, 10000, 2000))
+        self.assertEqual(t["sessions"], 1, "a sub-agent's tokens belong to its session")
+        fable = (100 * 8 + 1000 * 40 + 10000 * 0.20 + 2000 * 16) / 1e6          # 1-hour cache writes cost 2x input
+        haiku = (150000 * 0.10 + 1000 * 0.50) * 5 / 1e6                         # a prompt over 100,000 tokens: 5x
+        self.assertAlmostEqual(t["value_usd"], fable + haiku, places=4)
+        self.assertEqual(t["unpriced_tokens"], 550, "glm has no list price: counted, never priced")
+        by_model = {m["model"]: m for m in rep["models"]}
+        self.assertEqual((by_model["glm-5.3"]["value_usd"], by_model["glm-5.3"]["priced"]), (None, False))
+        self.assertAlmostEqual(by_model["claude-fable-5-2"]["value_usd"], fable, places=4)
+        self.assertEqual([b["name"] for b in rep["blueprints"]], ["max"])
+        self.assertEqual(len(rep["daily"]), 8)
+        self.assertEqual(sum(d["answers"] for d in rep["daily"]), 3)
+        self.assertEqual(cell.usage_report(self.cfg, 60, envs=self.envs)["totals"]["answers"], 4)
+        empty = cell.usage_report(self.cfg, 7, envs=[])
+        self.assertEqual((empty["totals"]["tokens"], empty["totals"]["value_usd"]), (0, 0.0))
+
+    def test_prices_match_exact_models_only(self):
+        self.assertEqual(cell.usage_price("claude-opus-4-5-20251101"), cell.USAGE_PRICES["claude-opus-4-5"])
+        self.assertEqual(cell.usage_price("claude-opus-4-8[1m]"), cell.USAGE_PRICES["claude-opus-4-8"])
+        self.assertEqual(cell.usage_price("claude-sonnet-4-20250514"), cell.USAGE_PRICES["claude-sonnet-4"])
+        self.assertIsNone(cell.usage_price("claude-opus-9-1"), "a newer model is never priced as an older one")
+        self.assertIsNone(cell.usage_price("glm-5.3"))
+        cfg = {"usage": {"prices": {"glm-5.3": {"input": 0.6, "output": 2.2}}}}
+        self.assertEqual(cell.usage_price("glm-5.3", cfg), (0.6, 2.2, 0.6, 0.6, 0.6))
+        self.assertAlmostEqual(cell.usage_value("glm-5.3", (1_000_000, 1_000_000, 0, 0, 0), {}, cfg), 2.8)
+        with self.assertRaises(cell.CellError):
+            cell.usage_price("x", {"usage": {"prices": {"x": {"input": "cheap"}}}})
+        tokens = (1000, 1000, 0, 0, 0)
+        plain = cell.usage_value("claude-opus-5-5", tokens, {})
+        self.assertAlmostEqual(plain, (1000 * 4 + 1000 * 20) / 1e6)
+        self.assertAlmostEqual(cell.usage_value("claude-opus-5-5", tokens, {"speed": "fast"}), plain * 2)
+        self.assertAlmostEqual(cell.usage_value("claude-opus-5-5", tokens, {"server_tool_use": {"web_search_requests": 3}}), plain + 0.03)
+        self.assertEqual(cell._usage_tokens({"input_tokens": 5, "cache_creation_input_tokens": 30,
+                                             "cache_creation": {"ephemeral_1h_input_tokens": 10}}), (5, 0, 0, 20, 10))
+
+    def test_quota_output_is_read_without_its_spinner(self):
+        text = "\x1b[2K\r\u280b Loading\r\u2819 Loading\r         \rGemini Models\tWeekly Limit Remaining\t87%\t2026-12-27T22:23:30Z\r\n\x1b[32mdone\x1b[0m\n"
+        self.assertEqual(cell.plain_output(text), ["Gemini Models\tWeekly Limit Remaining\t87%\t2026-12-27T22:23:30Z", "done"])
+        rows = cell.quota_rows(cell.plain_output(text) + ["Claude and GPT models   Five Hour Limit Remaining   6%"])
+        self.assertEqual(rows, [{"group": "Gemini Models", "label": "Weekly Limit Remaining", "percent": 87.0,
+                                 "resets": "2026-12-27T22:23:30Z"},
+                                {"group": "Claude and GPT models", "label": "Five Hour Limit Remaining", "percent": 6.0, "resets": ""}])
+        quota = cell.usage_quota(self.cfg)                   # the fake agy on PATH prints two rows behind a spinner
+        self.assertEqual([(q["runtime"], q["command"], len(q["rows"]), q["error"]) for q in quota], [("antigravity", "agy usage", 2, "")])
+
+        def failing(*_a, **_k):
+            return Namespace(stdout="", stderr="Error: Please sign in to view account usage.\n", returncode=1)
+        self.assertIn("Please sign in", cell.usage_quota(self.cfg, run=failing)[0]["error"])
+
+    def test_the_command_prints_a_table_or_json(self):
+        saved = cell.all_claude_envs
+        setattr(cell, "all_claude_envs", lambda cfg: self.envs)
+        try:
+            _, text = quiet(cell.cmd_usage, Namespace(days=7, json=False), self.cfg)
+            _, raw = quiet(cell.cmd_usage, Namespace(days=7, json=True), self.cfg)
+        finally:
+            setattr(cell, "all_claude_envs", saved)
+        self.assertIn("1 session, 3 answers", text)
+        self.assertIn("no list price", text)
+        self.assertIn("not a bill", text)
+        self.assertIn("antigravity quota, live (agy usage)", text)
+        data = json.loads(raw)
+        self.assertEqual((data["totals"]["answers"], data["quota"][0]["rows"][0]["percent"]), (3, 87.0))
+        with self.assertRaises(cell.CellError):
+            cell.cmd_usage(Namespace(days=0, json=False), self.cfg)
+
+
+class FallbackTests(FakeHome):
+    """A blueprint names another one that takes over when it hits a rate limit."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved["CELL_NO_UPDATE_CHECK"] = os.environ.get("CELL_NO_UPDATE_CHECK")
+        os.environ["CELL_NO_UPDATE_CHECK"] = "1"
+        self.proj, self.env = self.project()
+        os.chdir(self.proj)
+        for name in ("two", "three", "broken"):
+            quiet(cell.cmd_add, blueprint_args(name, provider="anthropic", model="sonnet"), self.cfg)
+
+    def test_fallback_is_checked_and_a_loop_ends(self):
+        quiet(cell.cmd_edit, Namespace(name="max", runtime=None, provider=None, model=None, api_key=None, api_key_env=None,
+                                       login=False, persona=None, permissions=None, fallback="two", no_hooks=None, hooks=None), self.cfg)
+        self.assertEqual(cell.load_config()["blueprints"]["max"]["fallback"], "two")
+        self.cfg["blueprints"]["two"]["fallback"] = "three"
+        self.cfg["blueprints"]["three"]["fallback"] = "max"
+        self.assertEqual(cell.fallback_chain(self.cfg, "max"), ["two", "three"], "max -> two -> three -> max stops before it repeats")
+        self.assertEqual(cell.fallback_chain(self.cfg, "max", override=""), [], "--fallback '' switches it off for one run")
+        self.assertEqual(cell.fallback_chain(self.cfg, "max", override="three"), ["three"])
+        self.assertEqual(cell.fallback_chain(self.cfg, "max", tried=["two"]), [])
+        for bad, says in (("max", "its own fallback"), ("nope", "unknown blueprint")):
+            with self.assertRaises(cell.CellError) as err:
+                cell.check_fallback(self.cfg, "max", bad)
+            self.assertIn(says, str(err.exception))
+        self.cfg["blueprints"]["max"]["fallback"] = "gone"
+        with contextlib.redirect_stderr(io.StringIO()) as warned:
+            self.assertEqual(cell.fallback_chain(self.cfg, "max"), [])
+        self.assertIn("not a blueprint any more", warned.getvalue())
+        _, listed = quiet(cell.cmd_list, None, self.cfg)
+        self.assertIn("fallback: three", listed)
+
+    def test_only_rate_limit_errors_count(self):
+        for text in ('API Error: 429 {"type":"error"}', "You've hit your limit · resets 3pm", "Claude usage limit reached",
+                     "RESOURCE_EXHAUSTED: Quota exceeded for model", "5-hour limit reached ∙ resets 4pm", "Too Many Requests",
+                     "rate_limit_error", "Your credit balance is too low"):
+            self.assertTrue(cell.rate_limited(text), text)
+        for text in ("context limit reached", "SyntaxError: unexpected token", "Login expired · Please run /login",
+                     "error 4290: disk", ""):
+            self.assertEqual(cell.rate_limited(text), "", text)
+        self.assertEqual(cell.rate_limited("\x1b[31m\u280b wait\rAPI Error: 429 too many\x1b[0m\nbye"), "API Error: 429 too many")
+
+    def test_one_shot_output_is_held_back_until_the_run_ends(self):
+        out, err = io.BytesIO(), io.BytesIO()
+        code, held, said = cell.run_one_shot(
+            [sys.executable, "-c", "import sys; print('small'); print('to stderr', file=sys.stderr); sys.exit(4)"],
+            dict(os.environ), out=out, err=err)
+        self.assertEqual((code, held, out.getvalue()), (4, b"small\n", b""), "nothing reached stdout: the caller decides")
+        self.assertEqual(err.getvalue(), b"to stderr\n")
+        self.assertIn("small", said)
+        self.assertIn("to stderr", said)
+        out = io.BytesIO()
+        code, held, _ = cell.run_one_shot([sys.executable, "-c", "print('x' * 5000)"], dict(os.environ), hold=1000,
+                                          out=out, err=io.BytesIO())
+        self.assertEqual((code, held, len(out.getvalue())), (0, None, 5001), "a long answer is passed on as it comes")
+        self.assertEqual(cell.run_and_wait([sys.executable, "-c", "import sys; sys.exit(7)"], dict(os.environ)), 7)
+
+    def test_one_shot_run_moves_on_to_the_fallback(self):
+        (self.tmp / "bin" / "claude").write_text(FAKE_LIMIT_CLAUDE)
+        cfg_file = self.cfgdir / "config.toml"
+        self.cfg["blueprints"]["max"]["fallback"] = "two"
+        self.cfg["blueprints"]["broken"]["fallback"] = "two"
+        self.cfg["hooks"] = {}
+        cell.save_config(self.cfg)
+        self.assertTrue(cfg_file.is_file())
+
+        def run(*args, stdin=b""):
+            return subprocess.run([sys.executable, "-I", str(CELL), *args], input=stdin, capture_output=True, cwd=self.proj,
+                                  env=os.environ, timeout=120)
+        r = run("max", "-p", "hello", "--output-format", "text", stdin=b"piped text")
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        self.assertEqual(r.stdout.decode(), "answer from .claude-env-two: ['-p', 'hello', '--output-format', 'text'] stdin='piped text'\n",
+                         "stdout holds the answer that worked and nothing else; the fallback got the same prompt and input")
+        self.assertIn("'max' stopped on a rate limit. Asking 'two' instead.", r.stderr.decode())
+        self.assertIn("API Error: 429", r.stderr.decode(), "what the first one printed is not lost: it is on stderr")
+        r = run("max", "-p", "hello", "--fallback", "")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("API Error: 429", r.stdout.decode())
+        r = run("broken", "-p", "hello")
+        self.assertEqual((r.returncode, r.stdout.decode()), (3, "some other failure\n"), "another kind of failure is not retried")
+        r = run("two", "-p", "hi")
+        self.assertEqual(r.stdout.decode(), "answer from .claude-env-two: ['-p', 'hi'] stdin=''\n",
+                         "a one-shot run prints the answer only: cell's own lines go to stderr")
+
+    def limit_log(self, *after):
+        log = self.env / "projects" / cell._claude_slug(self.proj) / "abcdabcd-2222-3333-4444-555555555555.jsonl"
+        log.write_text(user("please refactor the parser, my key is sk-ant-abcdefghijklmnop1234") +
+                       assistant("I split parse() into two functions; the tests still need updating.") + user("now update the tests") +
+                       jl({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "timestamp": "2026-11-01T10:02:00Z",
+                           "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "You've hit your limit · resets 3pm"}]}}) +
+                       "".join(after))
+        return log
+
+    def test_a_session_that_ended_on_a_rate_limit_is_recognised(self):
+        plan = cell.build_plan(self.cfg, "max", self.proj)
+        start = time.time() - 5
+        self.limit_log()
+        self.assertEqual(cell.session_hit_limit(plan, start), "You've hit your limit · resets 3pm")
+        self.limit_log(user("<command-name>/exit</command-name>"))
+        self.assertTrue(cell.session_hit_limit(plan, start), "leaving with /exit is not going on")
+        self.limit_log(user("try again please"), assistant("Done, the tests pass."))
+        self.assertEqual(cell.session_hit_limit(plan, start), "", "the session went on after the limit")
+        log = self.limit_log()
+        log.write_text(user("hi") + jl({"type": "assistant", "isApiErrorMessage": True, "error": "authentication_failed",
+                                        "message": {"content": [{"type": "text", "text": "Login expired · Please run /login"}]}}))
+        self.assertEqual(cell.session_hit_limit(plan, start), "", "another error is not a rate limit")
+        self.limit_log()
+        self.assertEqual(cell.session_hit_limit(plan, time.time() + 60), "", "an older session is not this run's")
+
+    def test_switch_hands_the_end_of_the_conversation_over(self):
+        log = self.limit_log()
+        text = cell.handoff_text(log, "claude", "max, claude", "on a rate limit")
+        self.assertIn("which stopped on a rate limit", text)
+        self.assertIn("Me: now update the tests", text)
+        self.assertIn("Claude: I split parse() into two functions", text)
+        self.assertNotIn("sk-ant-abcdefghijklmnop1234", text, "a key pasted into the old chat is not passed on")
+        self.assertNotIn("hit your limit", text, "the CLI's own error line is not part of the conversation")
+        code, shown = quiet(cell.cmd_switch, Namespace(name="two", source=None, show=True), self.cfg)
+        self.assertEqual(code, 0)
+        self.assertIn("<conversation>", shown)
+        launched = []
+        saved = cell.exec_runtime
+        setattr(cell, "exec_runtime", lambda cmd, env: launched.append((cmd, env)))
+        try:
+            quiet(cell.cmd_switch, Namespace(name="two", source="max", show=False), self.cfg)
+        finally:
+            setattr(cell, "exec_runtime", saved)
+        cmd, env = launched[0]
+        self.assertEqual(cmd[0], "claude")
+        self.assertIn("Me: now update the tests", cmd[-1], "the handover is the new session's first message")
+        self.assertTrue(env["CLAUDE_CONFIG_DIR"].endswith(".claude-env-two"))
+        other = self.home / "work" / "empty"
+        other.mkdir()
+        os.chdir(other)
+        code, shown = quiet(cell.cmd_switch, Namespace(name="two", source=None, show=True), self.cfg)
+        self.assertEqual(code, 1)
+        self.assertIn("nothing to hand over", shown)
+
+    def test_an_interactive_run_offers_the_fallback_after_a_rate_limit(self):
+        self.cfg["blueprints"]["max"]["fallback"] = "two"
+        asked, launched = [], []
+
+        def fake_session(cmd, env):
+            self.limit_log()                                 # the session the user just left ended on a rate limit
+            return 0
+        patches = {"tty": lambda: True, "run_and_wait": fake_session, "exec_runtime": lambda cmd, env: launched.append(cmd),
+                   "confirm": lambda prompt, assume_yes=False: asked.append(prompt) or True}
+        saved = {k: getattr(cell, k) for k in patches}
+        for k, v in patches.items():
+            setattr(cell, k, v)
+        try:
+            quiet(cell.cmd_run, Namespace(name="max", resume=None, cont=False, prompt=None, model=None, api_key=None,
+                                          extra=None, voice=False, cmd="run", fallback=None), self.cfg)
+        finally:
+            for k, v in saved.items():
+                setattr(cell, k, v)
+        self.assertIn("'max' stopped on a rate limit: You've hit your limit", asked[0])
+        self.assertIn("Carry on in this folder with 'two'", asked[0])
+        self.assertEqual(len(launched), 1)
+        self.assertIn("which stopped on a rate limit", launched[0][-1])
+
+
+class PlatformTests(unittest.TestCase):
+    """The parts of the macOS and Windows support that do not need those systems to be checked."""
+
+    def test_clipboard_open_and_installer_pick_the_systems_own_tools(self):
+        have = lambda *names: (lambda n: n if n in names else None)
+        self.assertEqual(cell.clipboard_tools("macos", {}, have("pbcopy")), (["pbpaste"], ["pbcopy"]))
+        self.assertEqual(cell.clipboard_tools("windows", {}, have("clip")), (None, None), "Windows needs no tool")
+        self.assertEqual(cell.clipboard_tools("linux", {}, have("xclip", "wl-copy"))[1], ["xclip", "-selection", "clipboard", "-i"])
+        self.assertEqual(cell.clipboard_tools("linux", {"WAYLAND_DISPLAY": "wayland-0"}, have("xclip", "wl-copy"))[1], ["wl-copy"])
+        self.assertEqual(cell.clipboard_tools("linux", {}, have("clip.exe")), (None, ["clip.exe"]), "WSL")
+        self.assertEqual(cell.clipboard_tools("linux", {}, have()), (None, None))
+        self.assertEqual(cell.open_command("https://x.invalid/a?b=1&c=2", "macos"), ["open", "https://x.invalid/a?b=1&c=2"])
+        self.assertEqual(cell.open_command("https://x.invalid/a?b=1&c=2", "windows"),
+                         ["rundll32", "url.dll,FileProtocolHandler", "https://x.invalid/a?b=1&c=2"], "no shell reads the link")
+        self.assertEqual(cell.open_command("f.txt", "linux", have("gio")), ["gio", "open", "f.txt"])
+        self.assertEqual(cell.open_command("f.txt", "linux", have()), [])
+        ps = "irm https://claude.ai/install.ps1 | iex"
+        self.assertEqual(cell.installer_command(ps, "windows", have("powershell")),
+                         (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], False),
+                         "cmd.exe cannot run a PowerShell one-liner")
+        with self.assertRaises(cell.CellError):
+            cell.installer_command(ps, "windows", have())
+        npm = "npm install -g @openai/codex"
+        self.assertEqual(cell.installer_command(npm, "windows", have("npm")), (npm, True))
+        with self.assertRaises(cell.CellError) as err:
+            cell.installer_command(npm, "linux", have())
+        self.assertIn("Node.js", str(err.exception))
+        self.assertEqual(cell.installer_command("curl -fsSL https://x.invalid | bash", "linux", have("curl")),
+                         ("curl -fsSL https://x.invalid | bash", True))
+        self.assertIn(cell.platform_name(), ("linux", "macos", "windows", sys.platform))
+
+    def test_key_names_map_to_each_systems_codes(self):
+        self.assertEqual([cell.mac_key(k) for k in ("a", "A", "Return", "Control_L", "Super_L", "F5", "?", "Prior")],
+                         [(0, False), (0, True), (36, False), (59, False), (55, False), (96, False), (44, True), (116, False)])
+        self.assertEqual([cell.win_key(k) for k in ("a", "A", "Return", "Control_L", "Super_L", "F5", "Prior", "7")],
+                         [(0x41, False), (0x41, True), (0x0D, False), (0xA2, False), (0x5B, False), (0x74, False), (0x21, False), (0x37, False)])
+        self.assertEqual(cell.win_key("?", lambda ch: 0x01BF), (0xBF, True), "other characters: where the layout has them")
+        for fn in (cell.mac_key, cell.win_key):
+            with self.assertRaises(cell.CellError):
+                fn("NoSuchKey")
+        self.assertEqual(cell.arm_combo("cmd+shift+T"), ["Super_L", "Shift_L", "t"])
+
+    def test_a_bmp_screenshot_becomes_the_arms_pixel_rows(self):
+        def bmp(w, h, bits, rows, packing=0, masks=b""):
+            body = b"".join(r + b"\0" * (-len(r) % 4) for r in rows)
+            head = struct.pack("<IiiHHIIiiII", 40 + len(masks), w, h, 1, bits, packing, len(body), 0, 0, 0, 0) + masks
+            return b"BM" + struct.pack("<IHHI", 14 + len(head) + len(body), 0, 0, 14 + len(head)) + head + body
+        blue, green, red, white = b"\xff\0\0", b"\0\xff\0", b"\0\0\xff", b"\xff\xff\xff"
+        pixels, w, h, offsets = cell.bmp_pixels(bmp(2, 2, 24, [red + white, blue + green]))      # stored bottom row first
+        self.assertEqual((w, h, offsets), (2, 2, (2, 1, 0)))
+        self.assertEqual(pixels, b"\xff\0\0\0" + b"\0\xff\0\0" + b"\0\0\xff\0" + b"\xff\xff\xff\0", "top row first, 4 bytes a pixel")
+        masks = struct.pack("<III", 0x000000FF, 0x0000FF00, 0x00FF0000)                          # this file stores R, G, B
+        pixels, w, h, offsets = cell.bmp_pixels(bmp(1, -2, 32, [b"\x0a\x0b\x0c\xff", b"\x01\x02\x03\xff"], 3, masks))
+        self.assertEqual((pixels, w, h, offsets), (b"\x0a\x0b\x0c\xff\x01\x02\x03\xff", 1, 2, (0, 1, 2)))
+        self.assertEqual(bytes(cell.arm_rgb(pixels, offsets)), b"\x0a\x0b\x0c\x01\x02\x03")
+        for bad in (b"not a bmp", bmp(2, 2, 8, [b"\0\0", b"\0\0"])):
+            with self.assertRaises(cell.CellError):
+                cell.bmp_pixels(bad)
+        retina = bytes([10, 20, 30, 0] * 4 + [50, 60, 70, 0] * 4)                                # 4x2 -> 2x1: each 2x2 block averaged
+        self.assertEqual(cell.arm_shrink(retina, 4, 2, 2, 1), bytes([30, 40, 50, 0] * 2))
+        self.assertEqual(cell.arm_shrink(retina, 4, 2, 4, 2), retina)
+        self.assertEqual(len(cell.arm_shrink(retina, 4, 2, 3, 2)), 3 * 2 * 4)
+
+    def test_each_system_gets_its_own_backend_and_wayland_gets_directions(self):
+        names = ("platform_name", "ArmMac", "ArmWin", "ArmX")
+        saved = {k: getattr(cell, k) for k in names}
+        env = {k: os.environ.pop(k, None) for k in ("WAYLAND_DISPLAY", "XDG_SESSION_TYPE")}
+        try:
+            setattr(cell, "ArmMac", lambda: "the macOS arm")
+            setattr(cell, "ArmWin", lambda: "the Windows arm")
+            setattr(cell, "ArmX", lambda display="": f"the X11 arm on {display or 'the default display'}")
+            for system, arm in (("macos", "the macOS arm"), ("windows", "the Windows arm"), ("linux", "the X11 arm on the default display")):
+                setattr(cell, "platform_name", lambda system=system: system)
+                self.assertEqual(cell.arm_backend(""), arm)
+            os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+            with self.assertRaises(cell.CellError) as err:
+                cell.arm_backend("")
+            for words in ("Wayland", "Log out", "Xorg", "XDG_SESSION_TYPE", "cell arm setup"):
+                self.assertIn(words, str(err.exception))
+            self.assertEqual(cell.arm_backend(":7"), "the X11 arm on :7", "a display named by the owner is used as asked")
+            setattr(cell, "platform_name", lambda: "macos")
+            finder = {"id": 1, "app": "Finder", "title": "Documents"}
+            self.assertEqual(cell.arm_match([finder, {"id": 2, "app": "Notes", "title": "files to sort"}], "files"), [finder],
+                             "an app name means that system's app")
+        finally:
+            for k, v in saved.items():
+                setattr(cell, k, v)
+            for k, v in env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+
+
+class UiTests(FakeHome):
+    """The dashboard answers the owner's browser only, and never hands out a key."""
+
+    SECRETS = ("bp-secret-not-real-12345", "zai-not-a-real-key-67890", "not-a-real-token-123456")
+
+    def setUp(self):
+        super().setUp()
+        import threading
+        agy = self.tmp / "bin" / "agy"
+        agy.write_text(FAKE_QUOTA_AGY)
+        agy.chmod(0o755)
+        self.proj, self.env = self.project()
+        os.chdir(self.proj)
+        log = self.env / "projects" / cell._claude_slug(self.proj) / "abcdabcd-2222-3333-4444-555555555555.jsonl"
+        log.write_text(user("how do I fix the checkout rounding", timestamp=days_ago(1)) +
+                       answer("msg_a", "claude-opus-5-5", days_ago(1), text="Round at the end, not per line.", input_tokens=10, output_tokens=100))
+        self.cfg["blueprints"]["glm"] = {"runtime": "claude", "provider": "zai", "model": "glm-5.3", "api_key": self.SECRETS[0]}
+        self.cfg["keys"]["zai"] = self.SECRETS[1]
+        cell.save_config(self.cfg)
+        cell.mcp_add(self.cfg, "github", "npx", ["-y", "gh"], env={"GITHUB_TOKEN": self.SECRETS[2]})
+        self.httpd, self.state = cell.ui_server(0, self.proj)
+        self.port = self.state.port
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.cookie = f"{self.state.cookie}={self.state.session}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        super().tearDown()
+
+    def ask(self, method, path, body=None, cookie=True, **headers):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        if cookie:
+            headers.setdefault("Cookie", self.cookie)
+        data = None
+        if body is not None:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=data, headers=headers)
+        res = conn.getresponse()
+        text = res.read().decode("utf-8", "replace")
+        conn.close()
+        return res.status, dict(res.getheaders()), text
+
+    def post(self, path, body, **headers):
+        headers.setdefault("X-Cell-Token", self.state.token)
+        status, _, text = self.ask("POST", path, body, **headers)
+        return status, json.loads(text)
+
+    def test_it_listens_on_this_machine_only_and_wants_the_key(self):
+        self.assertEqual(self.httpd.server_address[0], "127.0.0.1")
+        self.assertEqual(self.state.url(), f"http://127.0.0.1:{self.port}/?k={self.state.key}")
+        for path in ("/", "/api/overview", "/api/blueprints"):
+            status, _, text = self.ask("GET", path, cookie=False)
+            self.assertEqual(status, 403, path)
+            self.assertNotIn("blueprints", text.replace("cell ui", ""))
+        self.assertEqual(self.ask("GET", "/?k=wrong", cookie=False)[0], 403)
+        self.assertEqual(self.ask("GET", "/api/overview", Cookie=f"{self.state.cookie}=guess")[0], 403)
+        self.assertEqual(self.ask("GET", "/api/overview", Host="evil.example")[0], 403, "a page that points its own name here")
+        self.assertEqual(self.ask("GET", f"/?k={self.state.key}", cookie=False, Host=f"evil.example:{self.port}")[0], 403)
+        status, headers, _ = self.ask("GET", f"/?k={self.state.key}", cookie=False)
+        self.assertEqual((status, headers["Location"]), (303, "/"))
+        self.assertIn(self.cookie, headers["Set-Cookie"])
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+        self.assertIn("SameSite=Lax", headers["Set-Cookie"])
+        self.assertEqual(self.ask("GET", "/api/overview", Host=f"localhost:{self.port}")[0], 200)
+
+    def test_the_page_loads_nothing_from_anywhere_and_holds_no_secret(self):
+        status, headers, page = self.ask("GET", "/")
+        self.assertEqual(status, 200)
+        csp = headers["Content-Security-Policy"]
+        nonce = csp.split("script-src 'nonce-")[1].split("'")[0]
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertNotIn("unsafe", csp)
+        self.assertEqual((headers["X-Frame-Options"], headers["X-Content-Type-Options"], headers["Cache-Control"], headers["Server"]),
+                         ("DENY", "nosniff", "no-store", "cell"))
+        self.assertIn(f'<script nonce="{nonce}">', page)
+        self.assertIn(self.state.token, page)
+        for hidden in (self.state.key, self.state.session, *self.SECRETS):
+            self.assertNotIn(hidden, page)
+        self.assertNotIn("__", page.split("<script")[0].replace("__proto__", ""), "no placeholder left unfilled")
+        for outside in ("http://", "https://"):
+            self.assertNotIn(f'src="{outside}', page)
+            self.assertNotIn(f'href="{outside}', page)
+        self.assertNotIn("innerHTML", page, "data reaches the page as text, never as markup")
+        self.assertIn("<svg", cell.logo_svg())
+        self.assertEqual(cell.logo_svg().count('<g class="f f'), len(cell._LOGO_FRAMES))
+
+    def test_no_answer_ever_holds_a_raw_key(self):
+        paths = ("/api/overview", "/api/doctor", "/api/blueprints", "/api/show?name=glm", "/api/mcp", "/api/usage?days=7",
+                 "/api/quota", "/api/sessions", "/api/sessions?q=checkout")
+        for path in paths:
+            status, headers, text = self.ask("GET", path)
+            self.assertEqual(status, 200, f"{path}: {text[:200]}")
+            self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+            for secret in self.SECRETS:
+                self.assertNotIn(secret, text, path)
+        _, _, shown = self.ask("GET", "/api/show?name=glm")
+        self.assertIn(cell.mask(self.SECRETS[0]), json.loads(shown)["text"], "masked, as cell show prints it")
+        _, _, servers = self.ask("GET", "/api/mcp")
+        self.assertEqual(json.loads(servers)["servers"][0]["env"], {"GITHUB_TOKEN": cell.mask(self.SECRETS[2])})
+        _, _, found = self.ask("GET", "/api/sessions?q=checkout")
+        self.assertEqual([(s["id"], s["blueprint"]) for s in json.loads(found)["sessions"]], [("abcdabcd", "max")])
+        _, _, usage = self.ask("GET", "/api/usage?days=7")
+        self.assertEqual(json.loads(usage)["totals"]["answers"], 1)
+        self.assertEqual(self.ask("GET", "/api/nope")[0], 404)
+        self.assertEqual(self.ask("GET", "/api/usage?days=many")[0], 400)
+
+    def test_a_change_needs_the_pages_token_origin_and_json(self):
+        sync = {"action": "sync"}
+        self.assertEqual(self.post("/api/mcp", sync, **{"X-Cell-Token": "guess"})[0], 403)
+        self.assertEqual(self.post("/api/mcp", sync, Origin="https://evil.example")[0], 403)
+        self.assertEqual(self.post("/api/mcp", sync, Origin=f"http://127.0.0.1:{self.port + 1}")[0], 403)
+        self.assertEqual(self.post("/api/mcp", sync, **{"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(self.post("/api/mcp", sync, Host="evil.example")[0] if False else self.ask("POST", "/api/mcp", sync, Host="evil.example",
+                         **{"X-Cell-Token": self.state.token})[0], 403)
+        self.assertEqual(self.ask("POST", "/api/mcp", sync, cookie=False, **{"X-Cell-Token": self.state.token})[0], 403)
+        self.assertEqual(self.post("/api/mcp", sync, **{"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(self.post("/api/mcp", b"x" * (cell.UI_MAX_BODY + 1))[0], 413)
+        self.assertEqual(self.post("/api/mcp", b"{ not json")[0], 400)
+        self.assertEqual(self.post("/api/mcp", b"[1, 2]")[0], 400)
+        self.assertEqual(self.post("/api/nope", {})[0], 404)
+        status, res = self.post("/api/mcp", sync, Origin=f"http://127.0.0.1:{self.port}", **{"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(status, 200)
+        self.assertIn("claude env dir", res["message"])
+        self.assertEqual(sorted(json.loads((self.env / ".claude.json").read_text())["mcpServers"]), ["github"])
+
+    def test_blueprints_and_servers_can_be_managed_from_the_page(self):
+        saved_tty, saved_input = cell.tty, getattr(__builtins__, "input", None)
+        setattr(cell, "tty", lambda: True)                   # cell ui runs in a terminal: it must still never ask there
+        try:
+            status, res = self.post("/api/blueprints", {"action": "add", "name": "two", "runtime": "claude", "provider": "anthropic",
+                                                         "model": "sonnet", "auth_mode": "login", "fallback": "max"})
+        finally:
+            setattr(cell, "tty", saved_tty)
+        self.assertEqual(status, 200, res)
+        self.assertIn("added blueprint 'two'", res["message"])
+        self.assertEqual(cell.load_config()["blueprints"]["two"]["fallback"], "max")
+        status, res = self.post("/api/blueprints", {"action": "add", "name": "Bad Name", "runtime": "claude"})
+        self.assertEqual((status, res["error"]), (400, "name must be lowercase letters, digits, '-' or '_'"))
+        status, res = self.post("/api/blueprints", {"action": "edit", "name": "two", "runtime": "claude", "provider": "anthropic",
+                                                     "model": "sonnet", "auth_mode": "env", "key_env": "MY_KEY", "permissions": "plan",
+                                                     "fallback": "", "persona": ""})
+        self.assertEqual(status, 200, res)
+        two = cell.load_config()["blueprints"]["two"]
+        self.assertEqual((two["key_env"], two["auth"], two["permissions"], two.get("fallback")), ("MY_KEY", "", "plan", None))
+        self.assertEqual(self.post("/api/blueprints", {"action": "edit", "name": "two", "auth_mode": "env", "key_env": "not a name"})[0], 400)
+        self.assertEqual(self.post("/api/blueprints", {"action": "edit", "name": "two", "auth_mode": "provider"})[0], 200)
+        self.assertEqual(cell.load_config()["blueprints"]["two"]["key_env"], "")
+        self.assertEqual(cell.load_config()["blueprints"]["glm"]["api_key"], self.SECRETS[0], "the page can neither read nor wipe a stored key")
+        self.assertEqual(self.post("/api/blueprints", {"action": "delete", "name": "two"})[0], 200)
+        self.assertNotIn("two", cell.load_config()["blueprints"])
+        status, res = self.post("/api/mcp", {"action": "add", "name": "notes", "target": "npx -y notes-server --root ~/notes",
+                                             "secrets": "NOTES_TOKEN=tok-not-real-abcdefgh\nREGION: eu"})
+        self.assertEqual(status, 200, res)
+        notes = cell.load_config()["mcp"]["notes"]
+        self.assertEqual((notes["command"], notes["args"]), ("npx", ["-y", "notes-server", "--root", str(self.home / "notes")]))
+        self.assertEqual(notes["env"], {"NOTES_TOKEN": "tok-not-real-abcdefgh", "REGION": "eu"})
+        self.assertNotIn("tok-not-real-abcdefgh", self.ask("GET", "/api/mcp")[2])
+        self.assertEqual(self.post("/api/mcp", {"action": "add", "name": "q", "target": "npx 'open"})[0], 400)
+        self.assertEqual(self.post("/api/mcp", {"action": "disable", "name": "notes"})[0], 200)
+        self.assertFalse(cell.load_config()["mcp"]["notes"]["enabled"])
+        self.assertEqual(self.post("/api/mcp", {"action": "remove", "name": "notes"})[0], 200)
+        self.assertEqual(self.post("/api/mcp", {"action": "remove", "name": "notes"})[0], 400)
+        self.assertEqual(self.post("/api/mcp", {"action": "add", "name": 5, "target": "x"})[0], 400)
+
+    def test_doctor_and_update_check_are_reported_as_data(self):
+        report = cell.ui_doctor(self.cfg)
+        titles = [s["title"] for s in report["sections"]]
+        self.assertIn("config", titles)
+        self.assertIn("blueprints", titles)
+        self.assertTrue(all(i["mark"] in ("ok", "bad", "warn", "note") for s in report["sections"] for i in s["items"]))
+        newer = cell.ui_update_check(fetch=lambda: ("99.0.0", "something new"))
+        self.assertEqual((newer["newer"], newer["latest"], newer["current"]), (True, "99.0.0", cell.VERSION))
+        self.assertFalse(cell.ui_update_check(fetch=lambda: (cell.VERSION, ""))["newer"])
+
+        def offline():
+            raise OSError("no network")
+        with self.assertRaises(cell.CellError):
+            cell.ui_update_check(fetch=offline)
+        with self.assertRaises(cell.CellError):
+            cell.cmd_ui(Namespace(port=0, no_open=True), self.cfg)
