@@ -341,18 +341,28 @@ cell ui                       # serves on 127.0.0.1:4420 and opens your browser
 cell ui --no-open --port 4421
 ```
 
-Five pages over the same functions the commands use: overview (status,
+Six pages over the same functions the commands use: overview (status,
 doctor, update check), blueprints (list, add, edit, delete, dry-run plan),
-MCP servers (add, switch on and off, remove, sync), usage and quota, and
-sessions (newest, full-text search).
+MCP servers (add, switch on and off, remove, sync), usage and quota,
+sessions (Claude sessions by full text, Antigravity conversations by title,
+folder and id, each with the command that opens it), and tools: the desktop
+arm (on/off, whether it can reach a desktop, what it did lately), the key
+vault (names, variables and masked keys, with `cell vault use NAME` to copy)
+and learned rules (add, remove, learning on or off).
+
+Pages do not wait for each other: a slow answer (quota, a log scan, doctor)
+holds up nothing else, two requests for the same thing share one piece of
+work, and usage and quota are worked out in the background as soon as
+`cell ui` starts. Only changes take turns, because they rewrite the config.
 
 It is built to stay yours: the socket listens on `127.0.0.1` only; every
 request must name that address as its Host; the link the command prints
 holds a random key, and nothing is served without the cookie it sets, so
 another user of the same machine gets nothing; a change also needs the
 page's own Origin and a per-run token. The page loads nothing from the
-network. API keys are never sent to it (masked only), and it has no field
-for one: `cell keys set` stays in the terminal. On a server without a
+network. API keys are never sent to it (masked only, the vault's too), and
+it has no field for one: `cell keys set` and `cell vault add` stay in the
+terminal. On a server without a
 desktop, `cell ui` prints the `ssh -L` line to reach it from your computer.
 
 ## Key vault

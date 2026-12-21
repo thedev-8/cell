@@ -62,8 +62,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.12.0"
-WHATS_NEW = "codex, gemini and opencode built in; one MCP list for every agent (cell mcp); real token use and quota (cell usage); fallback on rate limits (cell switch); cell arm on macOS and Windows; local dashboard (cell ui)"
+VERSION = "2.13.0"
+WHATS_NEW = "Dashboard (cell ui): pages no longer wait for each other, Antigravity conversations in Sessions, a Tools page for the desktop arm, key vault (masked) and learned rules, phone layout fixed"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -4685,7 +4685,10 @@ MCP servers, one list for every agent (cell mcp):
     cell mcp sync                       update every env dir right now
 
 Dashboard in your browser (cell ui):
-  Blueprints, MCP servers, usage, quota and past sessions on one page.
+  Blueprints, MCP servers, usage, quota, past sessions (Claude and
+  Antigravity) and a Tools page: the desktop arm's on/off switch and log,
+  the key vault (masked, with the "cell vault use" command to copy) and
+  your learned rules (add, remove, switch learning on or off).
     cell ui                             opens it; Ctrl-C in the terminal stops it
     cell ui --no-open --port 4421       just print the link
   It answers on this machine only, and only through the link the command
@@ -11333,8 +11336,8 @@ def ui_arm(cfg, desktop=None) -> dict:
         with contextlib.suppress(ValueError):     # a line cut short by a crash is skipped
             e = json.loads(ln)
             if isinstance(e, dict):
-                detail = ", ".join(f"{k} {v}" for k, v in e.items()
-                                   if k not in ("t", "do", "picture") and v not in (None, False, ""))
+                detail = ", ".join(k if v is True else f"{k} {','.join(map(str, v)) if isinstance(v, list) else v}"
+                                   for k, v in e.items() if k not in ("t", "do", "picture") and v not in (None, False, ""))
                 entries.append({"when": str(e.get("t", "")), "action": str(e.get("do", "?")), "detail": search_redact(detail)[:300]})
     return {"enabled": bool(ac["enabled"]), "set_up": bool(cfg.get("arm")),
             "desktop": desktop if desktop is not None else ui_arm_desktop(ac),
@@ -11390,7 +11393,9 @@ def ui_learn_action(cfg, data: dict) -> dict:
         target = str(number)
     ns = argparse.Namespace(action=action, target=target or None, more=[], yes=False, env_dir=None, project=None, session=None)
     _, said = _captured(cmd_learn, ns, cfg)
-    return {"message": (said.strip().splitlines() or [f"learn {action}: done"])[0]}
+    first = (said.strip().splitlines() or [""])[0]
+    return {"message": {"on": "learning on: a finished session is read for new rules",
+                        "remove": f"removed rule {target}. Bring it back in a terminal: cell undo"}.get(action) or first or f"learn {action}: done"}
 
 
 class UiState:
@@ -11792,7 +11797,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .btn.danger:hover { background: #2A1512; border-color: var(--bad); }
 .btn.slim { min-height: 1.9rem; padding: 0 0.6rem; font-size: 13px; }
 .seg { display: inline-flex; border: 1px solid #4A3D36; border-radius: 4px; overflow: hidden; }
-.seg button { min-height: 2.25rem; padding: 0 0.85rem; background: transparent; border: 0; border-right: 1px solid #4A3D36; cursor: pointer; color: var(--quiet); }
+.seg button { min-height: 2.25rem; padding: 0 0.85rem; background: transparent; border: 0; border-right: 1px solid #4A3D36; cursor: pointer; color: var(--quiet); white-space: nowrap; }
 .seg button:last-child { border-right: 0; }
 .seg button:hover { color: var(--ink); background: var(--raised); }
 .seg button[aria-pressed="true"] { background: var(--raised); color: var(--ink); box-shadow: inset 0 -2px 0 var(--ember); }
@@ -11832,12 +11837,19 @@ dl.ledger dt, dl.ledger dd { margin: 0; padding: 0.5rem 0; border-bottom: 1px so
 dl.ledger dt { color: var(--quiet); font-size: 13px; padding-top: 0.6rem; }
 dl.ledger dd { overflow-wrap: anywhere; }
 dl.ledger dd .quiet { display: block; font-size: 13px; }
-pre.plan { margin: 0 0 1rem; padding: 1rem; background: var(--raised); overflow-x: auto; font-size: 13.5px; line-height: 1.55; white-space: pre; }
+pre.plan { margin: 0 0 1rem; padding: 1rem; background: var(--raised); font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 ul.checks { list-style: none; margin: 0 0 1rem; padding: 0; }
 ul.checks li { display: grid; grid-template-columns: 1.5rem minmax(0, 1fr); padding: 0.3rem 0; overflow-wrap: anywhere; }
 .mark { font-family: var(--mono); font-weight: 700; }
 .mark.ok { color: var(--good); } .mark.bad { color: var(--bad); } .mark.warn { color: var(--warn); } .mark.note { color: var(--quiet); }
 h3 { font: 500 13px/1.4 var(--sans); color: var(--quiet); margin: 1rem 0 0.25rem; }
+ol.rules { list-style: none; margin: 0 0 1rem; padding: 0; }
+ol.rules li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) auto; gap: 0.25rem 0.75rem; align-items: start; padding: 0.55rem 0; border-bottom: 1px solid var(--rule); }
+ol.rules .n { color: var(--quiet); font-family: var(--mono); padding-top: 0.05rem; }
+ol.rules .said { color: var(--quiet); font-size: 13px; margin: 0.2rem 0 0; }
+form.add { display: flex; gap: 0.5rem; margin: 0 0 1rem; max-width: 46rem; }
+form.add input { flex: 1; min-width: 0; }
+.onoff { display: flex; align-items: center; gap: 0.6rem; margin: 0 0 0.75rem; }
 
 /* usage */
 .hero { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 2.5rem; margin: 0 0 1.5rem; }
@@ -11892,13 +11904,15 @@ dialog .bar { margin: 1.25rem 0 0; justify-content: flex-end; }
 
 @media (max-width: 900px) {
   body { display: block; }
-  .rail { position: sticky; top: 0; z-index: 3; height: auto; flex-direction: row; align-items: center; gap: 0.75rem; padding: 0.5rem 0 0.5rem 1rem;
-    border-right: 0; border-bottom: 1px solid var(--rule); background: var(--ground); max-width: 100vw; }
-  .brand { flex-direction: row; align-items: center; flex: none; }
+  .rail { position: sticky; top: 0; z-index: 3; height: auto; flex-direction: row; align-items: flex-start; gap: 0.5rem; padding: 0.3rem 0.75rem 0.3rem 1rem;
+    border-right: 0; border-bottom: 1px solid var(--rule); background: var(--ground); }
+  .brand { flex-direction: row; align-items: center; flex: none; min-height: 2.75rem; }
   .brand .eye { width: 45px; height: 30px; }
   .brand span { display: none; }
-  .rail nav { flex-direction: row; overflow-x: auto; flex: 1; min-width: 0; gap: 0.25rem; padding-right: 1rem; scrollbar-width: none; }
-  .rail nav a { min-height: 2.75rem; white-space: nowrap; margin: 0; padding: 0 0.6rem; gap: 0.4rem; flex: none; }
+  .rail nav { flex-direction: row; flex-wrap: wrap; flex: 1; min-width: 0; gap: 0 0.15rem; }
+  .rail nav a { min-height: 2.75rem; white-space: nowrap; margin: 0; padding: 0 0.5rem; flex: none; }
+  .rail nav a::before { display: none; }
+  .rail nav a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--ember); border-radius: 0; }
   .where { display: none; }
   main { padding: 1.25rem 1rem 3rem; }
   h1 { font-size: 22px; }
@@ -11906,14 +11920,14 @@ dialog .bar { margin: 1.25rem 0 0; justify-content: flex-end; }
   .btn, .seg button, input[type="text"], input[type="search"], select { min-height: 2.75rem; }
   .btn.slim { min-height: 2.75rem; }
   .switch { height: 2.75rem; width: 2.75rem; }
-  .seg { display: flex; }
+  .seg { display: flex; flex: 1 1 100%; }
   .seg button { flex: 1; padding: 0 0.4rem; }
   table.stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   table.stack tr { display: block; padding: 0.6rem 0; border-bottom: 1px solid var(--rule); }
   table.stack td { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: 0.75rem; align-items: start; border: 0; padding: 0.2rem 0;
-    white-space: normal; min-width: 0; overflow-wrap: anywhere; }
+    white-space: normal; min-width: 0; overflow-wrap: anywhere; text-align: left; }
   table.stack td::before { content: attr(data-label); color: var(--quiet); font: 400 13px/1.7 var(--sans); }
-  table.stack td.acts { display: flex; flex-wrap: wrap; gap: 0.5rem; padding-top: 0.5rem; text-align: left; }
+  table.stack td.acts { display: flex; flex-wrap: wrap; gap: 0.5rem; padding-top: 0.5rem; }
   table.stack td.acts::before { display: none; }
   table.stack td.acts:empty { display: none; }
   table.stack td.acts .btn { margin: 0; }
@@ -11923,7 +11937,22 @@ dialog .bar { margin: 1.25rem 0 0; justify-content: flex-end; }
   dl.ledger dt { border-bottom: 0; padding-bottom: 0; }
   dl.ledger dd { padding-top: 0.1rem; }
   ol.sessions li { grid-template-columns: 1fr; }
+  ol.rules li { grid-template-columns: 2rem minmax(0, 1fr); }
+  ol.rules li .btn { grid-column: 2; justify-self: start; }
+  form.add { flex-wrap: wrap; }
+  form.add input { flex-basis: 100%; }
   td.acts .btn { margin: 0 0 0.35rem 0.35rem; }
+}
+@media (max-width: 640px) {
+  table.stack-sm thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table.stack-sm tr { display: block; padding: 0.6rem 0; border-bottom: 1px solid var(--rule); }
+  table.stack-sm td { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: 0.75rem; align-items: start; border: 0; padding: 0.2rem 0;
+    white-space: normal; min-width: 0; overflow-wrap: anywhere; text-align: left; }
+  table.stack-sm td::before { content: attr(data-label); color: var(--quiet); font: 400 13px/1.7 var(--sans); }
+  table.stack-sm td.acts { display: flex; flex-wrap: wrap; gap: 0.5rem; padding-top: 0.5rem; }
+  table.stack-sm td.acts::before { display: none; }
+  table.stack-sm td.acts:empty { display: none; }
+  table.stack-sm td.acts .btn { margin: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .switch::after { transition: none; } }
 </style>
@@ -11938,6 +11967,7 @@ dialog .bar { margin: 1.25rem 0 0; justify-content: flex-end; }
     <a href="#mcp">MCP servers</a>
     <a href="#usage">Usage &amp; quota</a>
     <a href="#sessions">Sessions</a>
+    <a href="#tools">Tools</a>
   </nav>
   <p class="where">Folder<span id="folder">__FOLDER__</span></p>
 </header>
@@ -11950,6 +11980,7 @@ dialog .bar { margin: 1.25rem 0 0; justify-content: flex-end; }
   <section id="mcp" aria-labelledby="title" hidden><div id="mcp-body"></div></section>
   <section id="usage" aria-labelledby="title" hidden><div id="usage-body"></div></section>
   <section id="sessions" aria-labelledby="title" hidden><div id="sessions-body"></div></section>
+  <section id="tools" aria-labelledby="title" hidden><div id="tools-body"></div></section>
 </main>
 <dialog id="dlg" aria-labelledby="dlg-title"></dialog>
 <script nonce="__NONCE__">
@@ -11996,6 +12027,15 @@ async function api(path, body) {
   if (!res.ok) throw new Error((data && data.error) || ("The dashboard answered with an error (" + res.status + ")."));
   return data;
 }
+
+/* An answer that comes back after a newer request for the same thing was sent is dropped:
+   const fresh = ticket("usage"); … await …; if (!fresh()) return; */
+const tickets = {};
+function ticket(name) {
+  const mine = tickets[name] = (tickets[name] || 0) + 1;
+  return () => tickets[name] === mine;
+}
+const showing = (tab) => (TABS[location.hash.slice(1)] ? location.hash.slice(1) : "overview") === tab;
 
 /* the eye blinks once: when the page opens and when a change was saved */
 const still = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -12045,7 +12085,7 @@ function usd(v, partial) {
   return t + (partial ? "+" : "");
 }
 const partial = (b) => b.unpriced_tokens > 0 && b.value_usd !== null;
-function table(heads, rows, empty, name, stack) {
+function table(heads, rows, empty, name, stack) {     // stack: true = one block per row below 900px, "sm" = below 640px
   if (stack) for (const tr of rows) [...tr.children].forEach((td, i) => {     // narrow screens: label left, the cell's content as one block right
     if (!heads[i] || td.classList.contains("acts")) return;
     td.dataset.label = heads[i].label;
@@ -12055,7 +12095,7 @@ function table(heads, rows, empty, name, stack) {
   });
   const thead = h("thead", {}, h("tr", {}, heads.map((x) => h("th", { scope: "col", class: x.num ? "num" : x.cls || null }, x.sr ? h("span", { class: "sr", text: x.label }) : x.label))));
   const body = rows.length ? rows : [h("tr", {}, h("td", { colspan: heads.length, class: "quiet" }, empty || "Nothing here."))];
-  return h("div", { class: "scroll", tabindex: "0", role: "region", "aria-label": name || (heads[0].label + " table") }, h("table", { class: stack ? "stack" : null }, thead, h("tbody", {}, body)));
+  return h("div", { class: "scroll", tabindex: "0", role: "region", "aria-label": name || (heads[0].label + " table") }, h("table", { class: stack === "sm" ? "stack-sm" : stack ? "stack" : null }, thead, h("tbody", {}, body)));
 }
 function ago(ts) {
   if (!ts) return "never";
@@ -12094,11 +12134,19 @@ function select(options, value) {
 }
 
 /* ---------------------------------------------------------------- overview */
+let doctorLast = null, doctorBusy = false;      // the last doctor report stays on the page until doctor runs again
+function doctorReport(r) {
+  const words = { ok: "ok", bad: "problem", warn: "warning", note: "note" }, signs = { ok: "✓", bad: "✗", warn: "!", note: "–" };
+  return [h("p", {}, h("span", { class: "mark " + (r.ok ? "ok" : "bad") }, r.ok ? "✓ " : "✗ "), (r.ok ? "Everything checks out." : "Doctor: " + r.summary + ".") + " Checked at " + r.at + "."),
+    r.sections.map((sec) => [h("h3", { text: sec.title }), h("ul", { class: "checks" }, sec.items.map((it) =>
+      h("li", {}, h("span", { class: "mark " + it.mark, "aria-hidden": "true" }, signs[it.mark]), h("span", {}, h("span", { class: "sr" }, words[it.mark] + ": "), it.text))))])];
+}
 async function loadOverview() {
-  const box = $("#overview-body");
+  const box = $("#overview-body"), fresh = ticket("overview");
   busy(box, "Reading cell's state…");
   let d;
-  try { d = await api("/api/overview"); } catch (e) { return fail(box, e, loadOverview); }
+  try { d = await api("/api/overview"); } catch (e) { return fresh() && fail(box, e, loadOverview); }
+  if (!fresh()) return;
   const c = d.counts;
   const upd = h("p", { id: "update-line" });
   const showUpdate = (u) => {
@@ -12114,19 +12162,22 @@ async function loadOverview() {
     catch (e) { put(upd, h("span", { class: "mark bad" }, "✗ "), e.message); }
     finally { checkBtn.disabled = false; checkBtn.textContent = "Check for updates"; }
   });
-  const doctorOut = h("div", {}, h("p", { class: "quiet" }, "Not run yet. It checks the config file, key storage, installed CLIs, every blueprint's sign-in, hooks and this folder's env dirs."));
-  const doctorBtn = h("button", { class: "btn", type: "button" }, "Run doctor");
+  const doctorOut = h("div", { id: "doctor-out" }, doctorLast ? doctorReport(doctorLast)
+    : h("p", { class: "quiet" }, "Not run yet. It checks the config file, key storage, installed CLIs, every blueprint's sign-in, hooks and this folder's env dirs."));
+  const doctorBtn = h("button", { class: "btn", type: "button", id: "doctor-btn", disabled: doctorBusy }, doctorBusy ? "Checking…" : doctorLast ? "Run doctor again" : "Run doctor");
   doctorBtn.addEventListener("click", async () => {
+    doctorBusy = true;
     doctorBtn.disabled = true; doctorBtn.textContent = "Checking…";
+    let failed = null;
     try {
       const r = await api("/api/doctor");
-      const words = { ok: "ok", bad: "problem", warn: "warning", note: "note" }, signs = { ok: "✓", bad: "✗", warn: "!", note: "–" };
-      put(doctorOut, 
-        h("p", {}, h("span", { class: "mark " + (r.ok ? "ok" : "bad") }, r.ok ? "✓ " : "✗ "), r.ok ? "Everything checks out." : "Doctor found: " + r.summary + "."),
-        r.sections.map((sec) => [h("h3", { text: sec.title }), h("ul", { class: "checks" }, sec.items.map((it) =>
-          h("li", {}, h("span", { class: "mark " + it.mark, "aria-hidden": "true" }, signs[it.mark]), h("span", {}, h("span", { class: "sr" }, words[it.mark] + ": "), it.text))))]));
-    } catch (e) { put(doctorOut, h("p", { class: "formerr", role: "alert", text: e.message })); }
-    finally { doctorBtn.disabled = false; doctorBtn.textContent = "Run doctor again"; }
+      r.at = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+      doctorLast = r;
+    } catch (e) { failed = e; }
+    doctorBusy = false;
+    const out = $("#doctor-out"), btn = $("#doctor-btn");       // the ones on the page now: it may have been drawn again meanwhile
+    if (out) put(out, failed ? h("p", { class: "formerr", role: "alert", text: failed.message }) : doctorReport(doctorLast));
+    if (btn) { btn.disabled = false; btn.textContent = doctorLast ? "Run doctor again" : "Run doctor"; }
   });
   done(box,
     h("dl", { class: "ledger" },
@@ -12151,9 +12202,12 @@ async function loadOverview() {
 /* -------------------------------------------------------------- blueprints */
 let BP = null;
 async function loadBlueprints() {
-  const box = $("#blueprints-body");
+  const box = $("#blueprints-body"), fresh = ticket("blueprints");
   busy(box);
-  try { BP = await api("/api/blueprints"); } catch (e) { return fail(box, e, loadBlueprints); }
+  let d;
+  try { d = await api("/api/blueprints"); } catch (e) { return fresh() && fail(box, e, loadBlueprints); }
+  if (!fresh()) return;
+  BP = d;
   const plan = h("div", { id: "plan" });
   const add = h("button", { class: "btn primary", type: "button", onclick: () => blueprintForm(null) }, "Add blueprint");
   if (!BP.blueprints.length) {
@@ -12174,13 +12228,15 @@ async function loadBlueprints() {
     table([{ label: "Name" }, { label: "CLI" }, { label: "Provider / model" }, { label: "Sign-in" }, { label: "Fallback" }, { label: "Permissions" }, { label: "Actions", sr: true }], rows, null, "Blueprints table", true), plan);
 }
 async function showPlan(name, plan) {
+  const fresh = ticket("plan");
   put(plan, h("p", { class: "state" }, "Working out what cell " + name + " would do…"));
   try {
     const r = await api("/api/show?name=" + encodeURIComponent(name));
+    if (!fresh()) return;
     put(plan, h("h2", {}, "Plan for " + r.name), h("p", { class: "quiet" }, "A dry run for the folder " + BP.folder + ": files, environment and command, with secrets masked. Nothing was started."),
       h("pre", { class: "plan", tabindex: "0", text: r.text }), h("p", {}, "Start it in a terminal: ", cmd(r.run)));
     plan.scrollIntoView({ block: "nearest" });
-  } catch (e) { put(plan, h("p", { class: "formerr", role: "alert", text: e.message })); }
+  } catch (e) { if (fresh()) put(plan, h("p", { class: "formerr", role: "alert", text: e.message })); }
 }
 function blueprintForm(b) {
   const editing = !!b;
@@ -12238,10 +12294,11 @@ function deleteBlueprint(b) {
 
 /* --------------------------------------------------------------------- mcp */
 async function loadMcp() {
-  const box = $("#mcp-body");
+  const box = $("#mcp-body"), fresh = ticket("mcp");
   busy(box);
   let d;
-  try { d = await api("/api/mcp"); } catch (e) { return fail(box, e, loadMcp); }
+  try { d = await api("/api/mcp"); } catch (e) { return fresh() && fail(box, e, loadMcp); }
+  if (!fresh()) return;
   const result = h("div", {});
   const add = h("button", { class: "btn primary", type: "button", onclick: mcpForm }, "Add server");
   const syncBtn = h("button", { class: "btn", type: "button" }, "Sync every env dir now");
@@ -12316,10 +12373,13 @@ async function loadUsage(fresh) {
     loadQuota();
   }
   for (const b of box.querySelectorAll(".seg button")) b.setAttribute("aria-pressed", String(Number(b.dataset.days) === usageDays));
-  $("#cmdline").textContent = "cell usage --days " + usageDays;
-  const main = $("#usage-main");
+  if (showing("usage")) $("#cmdline").textContent = "cell usage --days " + usageDays;
+  const main = $("#usage-main"), newest = ticket("usage");      // 7 → 30 → 90 clicked fast: only the last answer is drawn
   busy(main, "Reading the session logs…");
-  try { usageData = await api("/api/usage?days=" + usageDays + (fresh ? "&fresh=1" : "")); } catch (e) { return fail(main, e, () => loadUsage()); }
+  let d;
+  try { d = await api("/api/usage?days=" + usageDays + (fresh ? "&fresh=1" : "")); } catch (e) { return newest() && fail(main, e, () => loadUsage()); }
+  if (!newest()) return;
+  usageData = d;
   renderUsage(main, usageData);
 }
 function renderUsage(main, d) {
@@ -12344,9 +12404,9 @@ function renderUsage(main, d) {
       h("dl", {}, h("div", {}, h("dt", {}, "Sessions"), h("dd", { text: t.sessions.toLocaleString("en-US") })), h("div", {}, h("dt", {}, "Answers"), h("dd", { text: t.answers.toLocaleString("en-US") })),
         h("div", {}, h("dt", {}, "Tokens"), h("dd", { text: num(t.tokens) })), h("div", {}, h("dt", {}, "Of them from cache"), h("dd", { text: Math.round(100 * t.cache_read / t.tokens) + "%" })))),
     d.days > 1 ? [h("h2", {}, "Tokens per day"), chartBox,
-      h("details", {}, h("summary", {}, "The same days as a table"), table(byDay, d.daily.map((x) => row(x.date, x))))] : null,
-    h("h2", {}, "By blueprint"), table(byBp, d.blueprints.map((b) => row(b.name, b))),
-    h("h2", {}, "By model"), table(byModel, d.models.map((m) => row(m.model, m, m.priced ? null : "no list price"))),
+      h("details", {}, h("summary", {}, "The same days as a table"), table(byDay, d.daily.map((x) => row(x.date, x)), null, "Tokens per day table", "sm"))] : null,
+    h("h2", {}, "By blueprint"), table(byBp, d.blueprints.map((b) => row(b.name, b)), null, "Usage by blueprint table", "sm"),
+    h("h2", {}, "By model"), table(byModel, d.models.map((m) => row(m.model, m, m.priced ? null : "no list price")), null, "Usage by model table", "sm"),
     h("p", { class: "quiet small" }, "Counted from the session logs in " + d.envs + " claude env dir" + (d.envs === 1 ? "" : "s") + ": each answer once, with the tokens Claude Code recorded for it. Its small background calls (titles, summaries) are not in the logs, so real use is slightly higher. ",
       "API value is what these tokens cost at the public API list prices of " + d.prices.as_of + ", in USD. It is an estimate of what the work is worth, not a bill: a subscription is charged differently."),
     unpriced.length ? h("p", { class: "quiet small" }, "A + after an amount means more than shown: " + num(t.unpriced_tokens) + " tokens of " + unpriced.join(", ") + " have no list price in cell and are left out of the value rather than guessed. Add a price under [usage.prices.\"MODEL\"] in the config.") : null);
@@ -12392,10 +12452,11 @@ function drawChart(box, days) {
   put(box, svg, tip);
 }
 async function loadQuota(fresh) {
-  const box = $("#quota");
+  const box = $("#quota"), newest = ticket("quota");
   busy(box, "Asking the CLIs for their quota…");
   let d;
-  try { d = await api("/api/quota" + (fresh ? "?fresh=1" : "")); } catch (e) { return fail(box, e, () => loadQuota(true)); }
+  try { d = await api("/api/quota" + (fresh ? "?fresh=1" : "")); } catch (e) { return newest() && fail(box, e, () => loadQuota(true)); }
+  if (!newest()) return;
   const again = h("button", { class: "btn", type: "button", onclick: () => loadQuota(true) }, "Ask again");
   if (!d.quota.length) {
     return done(box, h("p", { class: "empty" }, "No installed CLI reports its quota. Antigravity does (agy usage); Claude Code shows its own with /usage inside a session."));
@@ -12424,25 +12485,119 @@ async function loadSessions() {
     const form = h("form", { class: "search", role: "search" }, input, h("button", { class: "btn primary", type: "submit" }, "Search"),
       h("button", { class: "btn", type: "button", onclick: () => { input.value = ""; sessQuery = ""; sessLimit = 50; loadSessions(); } }, "Newest"));
     form.addEventListener("submit", (ev) => { ev.preventDefault(); sessQuery = input.value.trim(); sessLimit = 50; loadSessions(); });
-    box.append(h("p", { class: "quiet" }, "What you and the agents wrote in the claude sessions of every project on this machine. Tool output is never indexed, and key-looking text is blanked."), form, h("div", { id: "sess-list" }));
+    box.append(h("p", { class: "quiet" }, "Conversations of every project on this machine. Claude sessions are searched by what you and the agent wrote (tool output is never indexed, key-looking text is blanked); Antigravity conversations by their title, folder and id."), form, h("div", { id: "sess-list" }));
   }
-  const list = $("#sess-list");
+  const list = $("#sess-list"), newest = ticket("sessions");
   busy(list, sessQuery ? "Searching…" : "Reading the session index…");
   let d;
-  try { d = await api("/api/sessions?limit=" + sessLimit + "&q=" + encodeURIComponent(sessQuery)); } catch (e) { return fail(list, e, loadSessions); }
+  try { d = await api("/api/sessions?limit=" + sessLimit + "&q=" + encodeURIComponent(sessQuery)); } catch (e) { return newest() && fail(list, e, loadSessions); }
+  if (!newest()) return;
   if (!d.sessions.length) {
     return done(list, h("p", { class: "empty" }, d.query ? h("strong", {}, "No session mentions: " + d.query + ". ") : h("strong", {}, "No sessions recorded yet. "),
-      d.query ? "Try fewer or other words; a phrase goes in \"double quotes\"." : "They appear here after the first conversation with a claude blueprint."));
+      d.query ? "Try fewer or other words; a phrase goes in \"double quotes\"." : "They appear here after the first conversation with a claude or antigravity blueprint."));
   }
   const marked = (text) => text.split(/(\[[^\]]*\])/).map((part) => /^\[[^\]]*\]$/.test(part) ? h("mark", { text: part.slice(1, -1) }) : part);
   done(list, h("p", { class: "quiet small" }, d.query ? d.sessions.length + (d.sessions.length === 1 ? " session mentions " : " sessions mention ") + (d.loose ? "some of: " : "all of: ") + d.query
       : "Newest " + d.sessions.length + " of " + d.total + " sessions"),
     h("ol", { class: "sessions" }, d.sessions.map((x) => h("li", {},
       h("div", { class: "when", text: x.when }),
-      h("div", {}, h("div", { class: "title", text: x.title }), h("div", { class: "meta" }, h("span", { class: "mono", text: x.blueprint }), " in ", h("span", { class: "mono", text: x.project }), ", id ", h("span", { class: "mono", text: x.id }),
+      h("div", {}, h("div", { class: "title", text: x.title }), h("div", { class: "meta" }, h("span", { class: "mono", text: x.blueprint }), " (" + x.runtime + ")",
+        x.project ? [" in ", h("span", { class: "mono", text: x.project })] : " (its folder is not recorded)", ", id ", h("span", { class: "mono", text: x.id }),
         x.hits > 1 ? ", " + x.hits + " matches" : "", x.exists ? "" : ", that folder is gone"), x.snippet ? h("p", { class: "snip" }, marked(x.snippet)) : null),
-      h("div", {}, x.exists && x.known ? copyBtn(x.open, "Copy open command") : copyBtn(x.read, "Copy read command"))))),
+      h("div", {}, x.open && (x.exists && x.known || !x.read) ? copyBtn(x.open, "Copy open command") : copyBtn(x.read, "Copy read command"))))),
     d.sessions.length >= d.limit && d.limit < 500 ? h("div", { class: "bar" }, h("button", { class: "btn", type: "button", onclick: () => { sessLimit = Math.min(500, sessLimit + 100); loadSessions(); } }, "Show more")) : null);
+}
+
+/* ------------------------------------------------------------------- tools */
+function loadTools() {
+  const box = $("#tools-body");
+  if (!box.children.length) {
+    box.append(h("h2", {}, "Desktop arm"), h("div", { id: "tool-arm" }), h("h2", {}, "Key vault"), h("div", { id: "tool-vault" }),
+      h("h2", {}, "Learned rules"), h("div", { id: "tool-learn" }));
+  }
+  loadArm(); loadVault(); loadLearn();          // three questions, asked side by side: one slow answer holds up nothing
+}
+async function loadArm(fresh) {
+  const box = $("#tool-arm"), newest = ticket("arm");
+  busy(box, "Looking for the desktop…");
+  let d;
+  try { d = await api("/api/arm" + (fresh ? "?fresh=1" : "")); } catch (e) { return newest() && fail(box, e, () => loadArm(true)); }
+  if (!newest()) return;
+  const sw = h("input", { type: "checkbox", class: "switch", role: "switch", id: "arm-on", checked: d.enabled });
+  sw.addEventListener("change", async () => {
+    sw.disabled = true;
+    try { const r = await api("/api/arm", { action: sw.checked ? "on" : "off" }); say(r.message); loadArm(); }
+    catch (e) { sw.checked = !sw.checked; sw.disabled = false; say(e.message, true); }
+  });
+  const check = (ok, bad, text) => h("li", {}, h("span", { class: "mark " + (ok ? "ok" : bad), "aria-hidden": "true" }, ok ? "✓" : bad === "bad" ? "✗" : "!"),
+    h("span", {}, h("span", { class: "sr" }, ok ? "ok: " : "not ready: "), text));
+  done(box,
+    h("p", { class: "quiet" }, "Lets an agent see the screen and use the pointer and keyboard when a task has no command or API. Off means no agent can, whatever it tries."),
+    h("div", { class: "onoff" }, sw, h("label", { for: "arm-on", class: "inline", text: d.enabled ? "On: agents may use the desktop" : "Off: agents cannot see or control the desktop" })),
+    h("ul", { class: "checks" },
+      check(d.desktop.ok, "bad", "Desktop: " + d.desktop.text), d.desktop.more.map((line) => h("li", {}, h("span", {}), h("span", { class: "quiet small", text: line }))),
+      check(d.ocr.ok, "warn", "Reading text on the screen: " + d.ocr.text),
+      check(d.skill, "warn", d.skill ? "The /arm skill is seeded for claude env dirs" : "The /arm skill is not seeded yet")),
+    d.set_up && d.skill ? null : h("p", {}, "Set it up once in a terminal: ", cmd("cell arm setup")),
+    h("h3", {}, "What the arm did lately"),
+    d.log.length ? table([{ label: "When" }, { label: "Action" }, { label: "Details" }], d.log.map((e) => h("tr", {},
+      h("td", { class: "tag", text: e.when }), h("td", { class: "name", text: e.action }), h("td", { class: "wrap", text: e.detail || "–" }))), null, "Arm actions table", true)
+      : h("p", { class: "empty" }, "No arm actions yet. Typed text is never logged, only its length."),
+    h("div", { class: "bar" }, h("button", { class: "btn", type: "button", onclick: () => loadArm(true) }, "Check again")));
+}
+async function loadVault() {
+  const box = $("#tool-vault"), newest = ticket("vault");
+  busy(box);
+  let d;
+  try { d = await api("/api/vault"); } catch (e) { return newest() && fail(box, e, loadVault); }
+  if (!newest()) return;
+  const intro = h("p", { class: "quiet" }, "Your projects' API keys, stored once in ", h("code", { text: d.path }), ". Keys are typed and read in the terminal only: this page gets their masked form, never the key.");
+  if (!d.keys.length) {
+    return done(box, intro, h("p", { class: "empty" }, h("strong", {}, "The vault is empty. "), "Add a key in a terminal, where you type it hidden: ", cmd("cell vault add provider/api")));
+  }
+  done(box, intro, table([{ label: "Name" }, { label: ".env variable" }, { label: "Key (masked)" }, { label: "Note" }, { label: "Use", sr: true }], d.keys.map((k) => h("tr", {},
+    h("td", { class: "name", text: k.name }), h("td", {}, h("code", { text: k.env })), h("td", {}, h("span", { class: "mono quiet", text: k.masked })),
+    h("td", { class: "wrap", text: k.note || "–" }), h("td", { class: "acts" }, copyBtn(k.use, "Copy: " + k.use)))), null, "Key vault table", true),
+    h("p", { class: "quiet small" }, "The copied command writes that key into the .env of the folder you run it in and keeps the file out of git. Add one: cell vault add provider/api."));
+}
+async function loadLearn() {
+  const box = $("#tool-learn"), newest = ticket("learn");
+  busy(box);
+  let d;
+  try { d = await api("/api/learn"); } catch (e) { return newest() && fail(box, e, loadLearn); }
+  if (!newest()) return;
+  const act = async (body, control) => {
+    if (control) control.disabled = true;
+    try { const r = await api("/api/learn", body); say(r.message); loadLearn(); return true; }
+    catch (e) { say(e.message, true); if (control) control.disabled = false; return false; }
+  };
+  const sw = h("input", { type: "checkbox", class: "switch", role: "switch", id: "learn-on", checked: d.on });
+  sw.addEventListener("change", async () => { if (!await act({ action: sw.checked ? "on" : "off" }, sw)) sw.checked = !sw.checked; });
+  const text = h("input", { type: "text", id: "rule-new", autocomplete: "off", placeholder: "Always show the exact command to run.", "aria-label": "A new rule" });
+  const addBtn = h("button", { class: "btn primary", type: "submit" }, "Add rule");
+  const form = h("form", { class: "add" }, text, addBtn);
+  form.addEventListener("submit", (ev) => { ev.preventDefault(); if (text.value.trim()) act({ action: "add", text: text.value.trim() }, addBtn); else text.focus(); });
+  const item = (r) => h("li", {}, h("span", { class: "n", text: r.n + "." }),
+    h("div", {}, r.text, r.date ? h("span", { class: "tag" }, " " + r.date) : null, r.evidence ? h("p", { class: "said", text: "You said: \u201c" + r.evidence + "\u201d" }) : null),
+    h("button", { class: "btn slim danger", type: "button", "aria-label": "Remove rule " + r.n, onclick: () => removeRule(r, act) }, "Remove"));
+  const everywhere = d.rules.filter((r) => r.scope === "global"), places = [...new Set(d.rules.filter((r) => r.scope !== "global").map((r) => r.where))].sort();
+  done(box,
+    h("p", { class: "quiet" }, "Short standing rules cell picked up from how you correct your agents, plus the ones you add. Every session loads them."),
+    h("div", { class: "onoff" }, sw, h("label", { for: "learn-on", class: "inline", text: d.on ? "On: a finished session is read for new rules" : "Off: no new rules are learned (the ones below stay)" })),
+    d.on && d.waiting ? h("p", { class: "quiet small" }, d.waiting + (d.waiting === 1 ? " chat is" : " chats are") + " waiting to be read.") : null,
+    d.targets.length ? h("p", { class: "quiet small" }, "Rules for every project are written into: " + d.targets.join(", "))
+      : h("p", {}, h("span", { class: "mark warn", "aria-hidden": "true" }, "! "), "No blueprint has a persona file to write rules into yet: ", cmd("cell edit NAME --persona ~/rules.md")),
+    form,
+    d.rules.length ? null : h("p", { class: "empty" }, "No rules yet. Add one above, or switch learning on and work as usual."),
+    everywhere.length ? [h("h3", {}, "Everywhere (" + everywhere.length + " of at most " + d.max_global + ")"), h("ol", { class: "rules" }, everywhere.map(item))] : null,
+    places.map((where) => { const own = d.rules.filter((r) => r.scope !== "global" && r.where === where);
+      return [h("h3", {}, "Only in " + (where || "one project") + " (" + own.length + " of at most " + d.max_project + ")"), h("ol", { class: "rules" }, own.map(item))]; }),
+    d.rules.length ? h("p", { class: "quiet small" }, "A removed rule comes back with cell undo. Move a rule to one project only: cell learn move N.") : null);
+}
+function removeRule(r, act) {
+  const go = h("button", { class: "btn danger", type: "button" }, "Remove rule " + r.n);
+  go.addEventListener("click", async () => { go.disabled = true; dlg.close(); await act({ action: "remove", n: r.n, text: r.text }); });
+  openDialog("Remove this rule?", h("p", { text: r.text }), go);
 }
 
 /* ------------------------------------------------------------------ router */
@@ -12452,6 +12607,7 @@ const TABS = {
   mcp: { title: "MCP servers", cmd: "cell mcp", load: loadMcp },
   usage: { title: "Usage & quota", cmd: "cell usage --days 7", load: () => loadUsage() },
   sessions: { title: "Sessions", cmd: "cell sessions --find WORDS", load: loadSessions },
+  tools: { title: "Tools & rules", cmd: "cell arm, cell vault, cell learn", load: loadTools },
 };
 function route() {
   const wanted = location.hash.slice(1), tab = TABS[wanted] ? wanted : "overview";
@@ -12890,7 +13046,8 @@ def build_parser():
     sp.add_argument("--days", type=int, default=7, metavar="N", help="how far back (default 7)")
     sp.add_argument("--json", action="store_true", help="print everything as JSON")
 
-    sp = sub.add_parser("ui", help="dashboard in your browser: blueprints, MCP servers, usage, sessions (this machine only)",
+    sp = sub.add_parser("ui", help="dashboard in your browser: blueprints, MCP servers, usage, sessions, arm, vault, rules "
+                                   "(this machine only)",
                         description="Serves a dashboard on 127.0.0.1 and opens it in your browser. It is reachable from "
                                     "this machine only, and only through the link this command prints (the link holds "
                                     "a key). API keys are never sent to the page. Ctrl-C stops it.")
