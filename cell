@@ -5152,15 +5152,25 @@ def arm_ancestors() -> set:
     return pids
 
 
-def arm_is_own_terminal(win) -> bool:
-    """Is this window the terminal (program) the command runs in?"""
+def arm_is_own_terminal(ax, win) -> bool:
+    """Is this window the terminal the command runs in? One terminal program
+    often owns several windows, each with another agent in it. So when the
+    terminal named ours ($WINDOWID is a window of that program), its other
+    windows are not it. Without that, every window of the program counts."""
+    if not win:
+        return False
     own = os.environ.get("WINDOWID", "")
-    return bool(win) and ((own.isdigit() and win["id"] == int(own)) or bool(win["pid"] and win["pid"] in arm_ancestors()))
+    if own.isdigit() and win["id"] == int(own):
+        return True
+    if not (win["pid"] and win["pid"] in arm_ancestors()):
+        return False
+    mine = ax.window(int(own)) if own.isdigit() else None
+    return not (mine and mine.get("pid") == win["pid"])
 
 
 def arm_own_terminal(ax: ArmX, args, what: str):
     """Keys sent while the agent's own terminal has the focus would be typed into the agent itself."""
-    if not getattr(args, "here", False) and arm_is_own_terminal(ax.active()):
+    if not getattr(args, "here", False) and arm_is_own_terminal(ax, ax.active()):
         raise CellError(f"the focused window belongs to the terminal this command runs in, so the {what} would be "
                         f"typed into it.\n  name the target:  cell arm {args.action} … --window chrome     "
                         f"(cell arm windows lists them)\n  really here:      add --here")
@@ -5362,7 +5372,7 @@ def arm_text_area(ax: ArmX, args, win=None) -> tuple:
     Returns (rectangle, window or None, how to say the same search again)."""
     if not win and not args.screen:
         win = ax.active()
-        if arm_is_own_terminal(win):              # it would read this very command line and find the words in it
+        if arm_is_own_terminal(ax, win):          # it would read this very command line and find the words in it
             raise CellError("the active window is the terminal this command runs in. Say where to look:\n"
                             f"  one window:    cell arm {args.action} … -w NAME      (cell arm windows lists them)\n"
                             f"  every window:  cell arm {args.action} … --screen")
@@ -5629,7 +5639,7 @@ def arm_wait(ax: ArmX, args) -> dict:
     if args.still:
         if not win and not args.screen:           # the window being worked in; other windows may never be still
             win = ax.active()
-            if arm_is_own_terminal(win):
+            if arm_is_own_terminal(ax, win):
                 raise CellError("the active window is the terminal this command runs in (it changes while the agent "
                                 "works). Say what to watch:  cell arm wait --still -w NAME   or   --screen")
         sw, sh = ax.size()

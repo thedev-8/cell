@@ -411,6 +411,9 @@ class FakeScreen:
     def active(self):
         return getattr(self, "act", None)
 
+    def window(self, wid):
+        return next((w for w in getattr(self, "wins", []) if w["id"] == wid), None)
+
 
 def slow_scale(data, w, h, u, n):
     """The obvious way to shrink an image by u/n: average each output pixel's n x n samples."""
@@ -562,6 +565,30 @@ class ArmTests(FakeHome):
                     os.environ["WINDOWID"] = saved
         finally:
             cell.arm_read_text = real
+
+    def test_another_window_of_the_same_terminal_program_is_not_the_agents_own(self):
+        ax, program = FakeScreen(), os.getppid()              # one terminal program, two windows, an agent in each
+        mine, other = ({"id": i, "pid": program, "x": 0, "y": 0, "w": 800, "h": 600, "title": "Terminal",
+                        "app": "Xfce4-terminal"} for i in (0x700001, 0x700002))
+        elsewhere = {**other, "id": 0x700003, "pid": 1}
+        ax.wins = [mine, other, elsewhere]
+        saved = os.environ.get("WINDOWID")
+        try:
+            os.environ["WINDOWID"] = str(mine["id"])
+            self.assertTrue(cell.arm_is_own_terminal(ax, mine))
+            self.assertFalse(cell.arm_is_own_terminal(ax, other), "the terminal said which window is ours")
+            os.environ["WINDOWID"] = "999"                    # a window that is gone: no telling them apart
+            self.assertTrue(cell.arm_is_own_terminal(ax, other))
+            os.environ["WINDOWID"] = str(elsewhere["id"])     # a leftover from another terminal program
+            self.assertTrue(cell.arm_is_own_terminal(ax, other))
+            os.environ.pop("WINDOWID")
+            self.assertTrue(cell.arm_is_own_terminal(ax, other), "no window named: the whole program counts")
+            self.assertFalse(cell.arm_is_own_terminal(ax, elsewhere))
+            self.assertFalse(cell.arm_is_own_terminal(ax, None))
+        finally:
+            os.environ.pop("WINDOWID", None)
+            if saved is not None:
+                os.environ["WINDOWID"] = saved
 
     def test_waiting_for_a_window_that_was_never_there_is_an_error(self):
         ax = FakeScreen()
