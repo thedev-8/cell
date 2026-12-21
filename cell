@@ -3203,7 +3203,8 @@ def cmd_show(args, cfg):
             print("settings.json changes:")
             for k in sorted(set(existing) | set(new)):
                 if existing.get(k) != new.get(k):
-                    print(f"    {k}: {json.dumps(existing.get(k))[:60]} -> {json.dumps(new.get(k))[:60]}")
+                    was, now = (t if len(t) <= 60 else t[:59] + "…" for t in (json.dumps(existing.get(k)), json.dumps(new.get(k))))
+                    print(f"    {k}: {was} -> {now}")      # (a long value is cut, and says so)
 
 
 def cmd_run(args, cfg):

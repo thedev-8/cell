@@ -2479,7 +2479,8 @@ class UiTests(FakeHome):
         self.assertIn(self.state.token, page)
         for hidden in (self.state.key, self.state.session, *self.SECRETS):
             self.assertNotIn(hidden, page)
-        self.assertNotIn("__", page.split("<script")[0].replace("__proto__", ""), "no placeholder left unfilled")
+        for placeholder in ("__NONCE__", "__TOKEN__", "__EYE__", "__FAVICON__", "__FOLDER__"):
+            self.assertNotIn(placeholder, page, "no placeholder left unfilled")     # (a random nonce may itself hold "__")
         for outside in ("http://", "https://"):
             self.assertNotIn(f'src="{outside}', page)
             self.assertNotIn(f'href="{outside}', page)
