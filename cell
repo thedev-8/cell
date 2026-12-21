@@ -59,7 +59,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.9.1"
+VERSION = "2.10.0"
 
 
 class CellError(Exception):
@@ -1597,6 +1597,8 @@ def write_instance(plan, cfg, cwd: Path):
     if plan["rt"].get("config") == "claude":
         ensure_recall_skill()
         refresh_arm_skill()
+    if plan["rt"].get("config") == "claude" or plan["rt"].get("plugin_dir"):
+        ensure_howto_skill()
     copied = copy_seed(plan)
     if plan["rt"].get("config") == "claude":
         refresh_arm_skill(env_dir)
@@ -3300,6 +3302,287 @@ def ensure_recall_skill():
                    ["seed/claude/skills/recall/SKILL.md"])
 
 
+HOWTO_SKILL = """---
+name: howto
+description: Plain-English guide to cell (every command, feature, and best way to use it). Use when the user types /howto or asks how cell works, how to set up blueprints, memory, vault, voice, arm, hooks, learn, or best practices.
+---
+
+# cell guide (/howto)
+
+When the user asks how cell works or types `/howto [topic]`, run the matching command and present the answer in plain, beginner-friendly language:
+
+- Overview + topic list: `cell howto`
+- One topic: `cell howto <topic>` (`start`, `daily`, `memory`, `keys`, `tools`, `safety`, `tips`)
+- Full guide: `cell howto all`
+
+Explain step by step with exact commands they can copy and run. Avoid technical jargon unless they ask for details.
+"""
+
+
+def ensure_howto_skill():
+    """Seed the /howto skill once (an empty skills/howto/ folder keeps it off)."""
+    d = seed_dir("claude") / "skills" / "howto"
+    if d.exists():
+        return
+    history_snapshot()
+    try:
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(HOWTO_SKILL, encoding="utf-8")
+    except OSError:
+        return
+    history_record("seed: /howto skill (built-in beginner guide to cell)",
+                   ["seed/claude/skills/howto/SKILL.md"])
+
+
+# --------------------------------------------------------------------------
+# Built-in beginner guide: cell howto [topic]  (aliases: cell /howto, cell guide)
+# --------------------------------------------------------------------------
+
+HOWTO_OVERVIEW = """\
+What cell is:
+  Think of cell as a work suit + toolbelt for AI coding agents (Claude,
+  Antigravity/agy, Kimi, GLM, and more). Every project folder gets its own
+  separate rules, memory, keys, and chat history — projects never mix.
+
+Start in 3 steps:
+  1. First-time setup:
+       cell init
+  2. Add an agent profile ("blueprint"):
+       cell add max --runtime claude --provider anthropic --model opus --login
+       cell add agy --runtime antigravity --login
+       (or just run 'cell add myagent' and answer the prompts)
+  3. Open any project folder and launch:
+       cd my-project
+       cell max          # starts Claude scoped to this folder
+       cell agy          # starts Antigravity scoped to this folder
+
+Everyday shortcuts (inside any project folder):
+  cell              open the interactive menu (no commands to memorize)
+  cell <name>       start that agent in this folder
+  cell <name> -c    continue this folder's latest chat
+  cell <name> -r    pick an older chat to resume (or -r <short-id>)
+  cell sessions     list this folder's chats with titles; type a number to open
+
+Topics — read one section at a time:
+  cell howto start    first 5 minutes: setup, adding agents, installing CLIs
+  cell howto daily    everyday workflow: continuing, resuming & searching chats
+  cell howto memory   per-folder memory, shared rules & self-learning (cell learn)
+  cell howto keys     keeping API keys safe (cell keys vs cell vault)
+  cell howto tools    built-in powers: desktop arm, voice input, /recall, plugins
+  cell howto safety   dry-run checks (cell show), doctor, hooks, history & undo
+  cell howto tips     best habits & clever ways to get the most out of cell
+  cell howto all      print the entire guide at once
+
+Tip: inside Claude or Antigravity chats you can also type /howto (or /howto tools)."""
+
+HOWTO_TOPICS = {
+    "start": ("First 5 minutes: setup & adding agents", """\
+1. Run one-time setup:
+     cell init
+   This creates your config folder (~/.config/cell) and checks which AI CLIs
+   are already installed on your machine.
+
+2. Install a missing AI CLI (if needed):
+     cell runtime list
+     cell runtime install claude        # or: kimi, antigravity
+
+3. Add one or more blueprints (saved agent profiles):
+     # Claude subscription (signs in once per folder env)
+     cell add max --runtime claude --provider anthropic --model opus --login
+
+     # Google Antigravity CLI (signs in once for your machine)
+     cell add agy --runtime antigravity --login
+
+     # Z.ai GLM using the Claude CLI
+     cell add glm --provider zai --model glm-5.3
+     cell keys set zai                  # prompts hidden so keys stay out of history
+
+     # Kimi Code subscription
+     cell add kimicode --runtime kimi --provider kimi --model kimi-code/k3 --login
+
+     # Guided setup (asks each question step by step):
+     cell add myagent
+
+4. Check that everything is healthy:
+     cell doctor
+
+5. Enter any project folder and launch:
+     cd my-project
+     cell max                           # short for: cell run max"""),
+
+    "daily": ("Everyday workflow: chats, folders & searching", """\
+Launching in a project folder:
+  cell max                      start a fresh chat in this folder
+  cell max -c                   continue this folder's most recent chat
+  cell max -r                   pick from this folder's past chats
+  cell max -r 3f2a9c1e          open one specific chat by its 8-char ID
+  cell max -p "explain this"    ask one quick question, get the answer, exit
+  cell max --model sonnet       use a different model for just this run
+
+Browsing & searching past chats:
+  cell sessions                 list chats in THIS folder; type a number to open
+  cell sessions --all           list chats across ALL your project folders
+  cell sessions max -n 30       show more history for one blueprint
+  cell sessions --find login bug
+                                search what you and the agent talked about in
+                                every project (prints matching session IDs)
+  cell sessions --read ID --find login bug
+                                read the matching part of that chat
+
+Interactive menu (great when you don't want to remember flags):
+  cell                          lists your blueprints, marks which ones already
+                                exist in this folder, and gives 1-key shortcuts"""),
+
+    "memory": ("Per-folder memory, rules & self-learning", """\
+Per-folder memory (zero cross-project leaks):
+  - Every project folder keeps its own private memory.
+  - Project A never sees Project B's memory.
+  - If you run BOTH Claude (e.g. cell max) and Antigravity (cell agy) in the
+    same folder, cell shares that folder's memory between them automatically.
+
+Shared rules ("persona"):
+  - Give a blueprint an instructions file so it follows your rules in every
+    project:
+      cell templates list                       # built-in starter templates
+      cell edit max --persona ~/my-rules.md     # or a template name
+
+Self-improving rules (cell learn):
+  - After a session finishes, cell can notice corrections or lasting
+    preferences you gave ("keep answers short", "always check X") and turn
+    them into short rules automatically:
+      cell learn                 list learned rules (and any new ones added)
+      cell learn on / off        enable or pause automatic learning
+      cell learn add "RULE"      add a rule yourself
+      cell learn remove N        remove rule #N
+      cell learn move N global   promote a project rule to all projects (or vice versa)
+      cell learn merge           clean up & combine overlapping rules"""),
+
+    "keys": ("API keys & cell vault (never leak secrets)", """\
+cell keeps two kinds of keys cleanly separated and out of git:
+
+1. AI provider keys (used by the agent itself):
+     cell keys set zai           prompts hidden; stored in ~/.config/cell (0600)
+     cell keys list              shows providers with masked keys
+     cell key myagent            set a key for one specific blueprint only
+   Keys are passed in memory when launching — never written into project files.
+
+2. Project API keys (your apps' Stripe, OpenAI, RPC, bot tokens) — cell vault:
+   Store each key ONCE under a clear name like provider/api, then drop only
+   what a project needs into its .env:
+     cell vault add openai/api   prompts hidden (optional: --env VAR --note "...")
+     cell vault                  list all saved keys (masked)
+     cell vault use openai/api   writes it into ./.env AND makes git ignore .env
+     cell vault use openai/api=MY_KEY
+                                 writes it under a custom variable name
+     cell vault import .env      pull keys from an existing .env into the vault
+     cell vault copy openai/api  copy one key to clipboard without printing it"""),
+
+    "tools": ("Built-in superpowers: arm, voice, /recall & plugins", """\
+Desktop eyes & hands (cell arm — Linux X11, nothing to install):
+  Lets an agent see your screen, click buttons/text, type, and open apps when
+  a task has no CLI or API:
+    cell arm setup                      check desktop & enable /arm in chats
+    cell arm open chrome                focus Chrome or launch it
+    cell arm look                       take a screenshot (prints PNG path)
+    cell arm click --text "Allow" -w chrome
+    cell arm type "hello" --enter -w chrome
+    cell arm off / cell arm on          instant master off/on switch
+    cell arm log                        see every action the arm took
+
+Voice input (cell voice):
+  Speak prompts instead of typing, or transcribe audio/voice notes:
+    cell voice setup                    pick private local Whisper or a speech API
+    cell max --voice                    speak your opening prompt before launch
+    cell voice listen --copy            dictate and copy text to clipboard
+    cell voice transcribe note.ogg      transcribe audio files (or use /voice in chat)
+
+Search past chats inside a chat (/recall):
+  Type '/recall' or ask "check my earlier chat about X" — the agent searches
+  your past Claude sessions with 'cell sessions --find' and brings back context.
+
+Claude Code plugins (cell plugins):
+  Install once and cell wires it into every Claude env automatically:
+    cell plugins add pyright-lsp
+    cell plugins list"""),
+
+    "safety": ("Dry-run checks, doctor, hooks, history & undo", """\
+Check before you run:
+  cell show max                 dry-run: exact files, env vars & launch command
+                                (all secrets masked)
+  cell status                   config path, installed CLIs & envs in this folder
+  cell doctor                   full health check (permissions, keys, git leaks)
+
+Hooks (automation on events):
+  Run your own scripts on events like stop or post_tool_use (for example:
+  auto-save commits or after-edit checks) across Claude & Antigravity:
+    cell hooks list
+    cell hooks set stop "your-command"
+    cell edit max --no-hooks            turn hooks off for one blueprint
+
+Undo changes to your setup (cell history & cell undo):
+  cell keeps a private local history of ~/.config/cell (rules, templates,
+  seed skills — NEVER keys or config.toml):
+    cell history                        list recent changes
+    cell history 1                      inspect the newest change
+    cell undo                           take back the newest change
+
+Cleaning up a folder:
+  cell clean                            delete this folder's env dirs (asks first)"""),
+
+    "tips": ("Best ways to use cell", """\
+1. Always cd into the project folder first:
+   Each folder owns its own chats and memory. Starting inside the right folder
+   keeps every project neat and separate.
+
+2. Pair two agents on the same project folder:
+   Run 'cell max' (Claude) and 'cell agy' (Antigravity) in the same folder.
+   Both share that folder's memory and rules. To hand work from Claude to agy,
+   open 'cell agy' and say: "use /recall to read my last Claude chat here".
+
+3. Use cell vault from day one:
+   Never paste API keys into chat or commit .env files. Store keys once with
+   'cell vault add provider/api' and run 'cell vault use provider/api' in any
+   project that needs them.
+
+4. Preview new setups with 'cell show <name>':
+   After adding or editing a blueprint, run 'cell show <name>' once to confirm
+   the model, provider, permissions, and key source before launching.
+
+5. Use the menu when unsure:
+   Just type 'cell' in any folder — press a number to run, c to continue,
+   l for sessions, o for doctor, or h for this guide.
+
+6. Customizing terminal output (useful in scripts):
+   CELL_NO_BLINK=1   static eye logo (no blink animation)
+   CELL_NO_BANNER=1  hide the logo banner completely
+   NO_COLOR=1        disable ANSI colors"""),
+}
+
+
+def cmd_howto(args, cfg):
+    topic = (getattr(args, "topic", None) or "").strip().lower()
+    if not topic:
+        if not print_banner("how to use cell", Path.cwd()):
+            print(f"── {APP} v{VERSION} how-to guide ──\n")
+        print(HOWTO_OVERVIEW)
+        return
+    if topic == "all":
+        if not print_banner("complete guide", Path.cwd()):
+            print(f"── {APP} v{VERSION} complete guide ──\n")
+        print(HOWTO_OVERVIEW)
+        for key, (title, body) in HOWTO_TOPICS.items():
+            print(f"\n══ {key}: {title} ══\n{body}")
+        return
+    if topic not in HOWTO_TOPICS:
+        valid = ", ".join(list(HOWTO_TOPICS) + ["all"])
+        raise CellError(f"unknown howto topic '{topic}'.{suggest(topic, list(HOWTO_TOPICS) + ['all'])}\n"
+                        f"  Try: cell howto <topic>   (topics: {valid})")
+    title, body = HOWTO_TOPICS[topic]
+    print(f"\n── {APP} howto: {title} ──\n")
+    print(body)
+    print("\nMore topics: cell howto   |   Full guide: cell howto all")
+
+
 def search_db_path() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / APP / "sessions.db"
 
@@ -4053,6 +4336,7 @@ def cmd_init(args, cfg):
     print("  cell add agy --runtime antigravity --login                     (Google Antigravity CLI)")
     print("  cd <project> && cell max          (same as: cell run max)")
     print("  cell voice setup                     (optional: speak prompts, transcribe voice notes)")
+    print("  cell howto                           (plain-English guide to every feature)")
     print("or just type 'cell' for the menu")
 
 
@@ -7862,7 +8146,7 @@ def interactive(cfg):
             mark = "•" if name in here else " "
             print(f"  {i} {mark} {name:<14} {bp_label(bp)}")
         print("\n  <n> run    r resume    c continue    l sessions here    f find in past sessions    s show")
-        print("  a add    e edit    d delete    p providers    k keys    o doctor    q quit")
+        print("  a add    e edit    d delete    p providers    k keys    o doctor    h howto    q quit")
         print("  (r, c, s, e, d take a number too: r2 = resume blueprint 2)")
         try:
             choice = input("\n> ").strip().lower()
@@ -7925,6 +8209,11 @@ def interactive(cfg):
                 cmd_keys(argparse.Namespace(action="list", provider=None, key=None), cfg)
             elif choice == "o":
                 cmd_doctor(None, cfg)
+            elif choice in ("h", "?"):
+                cmd_howto(argparse.Namespace(topic=None), cfg)
+                topic = ask("topic (start/daily/memory/keys/tools/safety/tips/all, Enter to go back)")
+                if topic:
+                    cmd_howto(argparse.Namespace(topic=topic), cfg)
             else:
                 print("?")
         except CellError as e:
@@ -7958,6 +8247,7 @@ setup:
   cell show glm                # dry-run: files, env and command, secrets masked
   cell doctor                  # is everything set up right?
   cell arm setup               # let agents see and use the desktop (look, click, type)
+  cell howto                   # plain-English guide to every feature & best practices
 
 'cell COMMAND -h' shows the options of one command.
 """
@@ -8184,11 +8474,14 @@ def build_parser():
     sp.add_argument("--force", action="store_true", help="overwrite blueprints that already exist")
     sp.add_argument("--dry-run", action="store_true")
 
+    sp = sub.add_parser("howto", help="plain-English guide to cell (aliases: /howto, guide)")
+    sp.add_argument("topic", nargs="?", help="start | daily | memory | keys | tools | safety | tips | all")
+
     sub.add_parser("init", help="first-time setup")
     return p
 
 
-ALIASES = {"ls": "list", "rm": "remove"}
+ALIASES = {"ls": "list", "rm": "remove", "guide": "howto", "/howto": "howto"}
 RUNTIME_FLAG_OPTS = ("--prompt-flag", "--resume-flag", "--continue-flag", "--model-flag")
 
 COMMANDS = {
@@ -8198,7 +8491,8 @@ COMMANDS = {
     "hooks": cmd_hooks, "templates": cmd_templates, "sessions": cmd_sessions,
     "clean": cmd_clean, "import": cmd_import, "init": cmd_init, "voice": cmd_voice,
     "learn": cmd_learn, "plugins": cmd_plugins, "vault": cmd_vault,
-    "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "hook-bridge": cmd_hook_bridge,
+    "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "howto": cmd_howto,
+    "hook-bridge": cmd_hook_bridge,
 }
 
 

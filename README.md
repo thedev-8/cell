@@ -25,6 +25,7 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 | Your projects' API keys | — | `cell vault`: every key stored once as `provider/api`; `use` writes a project's `.env` and git-ignores it |
 | Find an old conversation | — | `cell sessions --find WORDS`: full-text search over every project's sessions; a `/recall` skill lets the agent look things up itself |
 | Undo a change to your setup | — | `cell history` / `cell undo`: learned rules and edits to guides, tools and seed files are recorded privately; keys never are |
+| Built-in beginner guide | — | `cell howto` (`cell /howto`, `cell guide`, plus `/howto` inside chats): plain-English walkthrough of every feature and best practices |
 
 ## Install
 
@@ -185,6 +186,7 @@ cell run [n] [-r [ID] | -c] [-p prompt] [--voice] [--model M] [--api-key K] [-- 
 cell show [n] [...]         dry-run of `run`: files, env, command, secrets masked
 cell status                 config path, runtimes, instances here
 cell doctor                 health check: config, runtimes, keys, instances, git
+cell howto [topic]          plain-English guide to every feature & best practices (aliases: /howto, guide; also /howto in chat)
 cell keys [set|list|remove]          global keys, one per provider (set prompts if no key given)
 cell key <n> [key]                   per-blueprint key
 cell provider [list|add|show|remove]

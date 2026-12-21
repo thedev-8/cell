@@ -1306,7 +1306,7 @@ class SharedHomeRuntimeTests(FakeHome):
         self.assertEqual(err, "")
         plugin = self.home / ".gemini" / "config" / "plugins" / "cell"
         self.assertEqual(json.loads((plugin / "plugin.json").read_text()), {"name": "cell"})
-        self.assertEqual(sorted(d.name for d in (plugin / "skills").iterdir()), ["arm", "recall"])
+        self.assertEqual(sorted(d.name for d in (plugin / "skills").iterdir()), ["arm", "howto", "recall"])
         self.assertEqual((plugin / "skills" / "recall" / "SKILL.md").read_text(), (recall / "SKILL.md").read_text())
         self.assertEqual((plugin / "skills" / "arm" / "extra.txt").read_text(), "more")
         hooks = json.loads((plugin / "hooks.json").read_text())["cell"]
@@ -1325,7 +1325,8 @@ class SharedHomeRuntimeTests(FakeHome):
                          "learning is on: cell has to hear of each turn, also without a stop hook")
         self.cfg["hooks"] = {"post_compact": "true"}
         self.run_instance()
-        self.assertEqual([d.name for d in (plugin / "skills").iterdir()], ["recall"], "the plugin follows the seed")
+        self.assertEqual(sorted(d.name for d in (plugin / "skills").iterdir()), ["howto", "recall"],
+                         "the plugin follows the seed")
         self.assertIn("newer", (plugin / "skills" / "recall" / "SKILL.md").read_text())
         self.assertFalse((plugin / "hooks.json").exists(), "no hook agy can run: no hooks file")
         self.assertFalse((plugin / "hook").exists())
@@ -1597,6 +1598,58 @@ class BannerTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+class HowtoTests(unittest.TestCase):
+    def test_howto_overview_topics_all_aliases_and_unknown(self):
+        self.assertEqual(cell.rewrite_argv(["/howto"]), ["howto"])
+        self.assertEqual(cell.rewrite_argv(["/howto", "tools"]), ["howto", "tools"])
+        self.assertEqual(cell.rewrite_argv(["guide", "start"]), ["howto", "start"])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cell.cmd_howto(Namespace(topic=None), {})
+        overview = buf.getvalue()
+        self.assertIn("Start in 3 steps", overview)
+        for topic in cell.HOWTO_TOPICS:
+            self.assertIn(f"cell howto {topic}", overview)
+
+        for topic in cell.HOWTO_TOPICS:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cell.cmd_howto(Namespace(topic=topic), {})
+            self.assertTrue(buf.getvalue().strip(), f"empty howto topic {topic}")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cell.cmd_howto(Namespace(topic="all"), {})
+        full = buf.getvalue()
+        for topic, (title, _) in cell.HOWTO_TOPICS.items():
+            self.assertIn(f"══ {topic}: {title} ══", full)
+
+        with self.assertRaises(cell.CellError) as cm:
+            cell.cmd_howto(Namespace(topic="toolz"), {})
+        self.assertIn("tools", str(cm.exception))
+        self.assertIn("cell howto <topic>", str(cm.exception))
+
+    def test_howto_skill_seeded_and_opt_out_respected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("CELL_HOME")
+            os.environ["CELL_HOME"] = tmp
+            try:
+                cell.ensure_howto_skill()
+                skill = Path(tmp) / "seed" / "claude" / "skills" / "howto" / "SKILL.md"
+                self.assertTrue(skill.is_file())
+                self.assertIn("name: howto", skill.read_text())
+                # Deleting SKILL.md while keeping the folder opts out cleanly
+                skill.unlink()
+                cell.ensure_howto_skill()
+                self.assertFalse(skill.exists())
+            finally:
+                if old is None:
+                    os.environ.pop("CELL_HOME", None)
+                else:
+                    os.environ["CELL_HOME"] = old
 
 
 if __name__ == "__main__":
