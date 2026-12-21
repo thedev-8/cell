@@ -218,6 +218,58 @@ DEFAULT_RUNTIMES = {
         "install_unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         "install_windows": "irm https://antigravity.google/cli/install.ps1 | iex",
     },
+    "codex": {
+        "binary": "codex",
+        "env_var": "CODEX_HOME",
+        "config": "none",
+        "model_mode": "flag",
+        "model_optional": True,
+        "providers": ["openai", "openrouter"],
+        "default_provider": "openai",
+        "prompt_flag": "exec",
+        "resume_flag": "resume",
+        "continue_flag": ["resume", "--last"],
+        "model_flag": "--model",
+        "permission_flags": {"bypass": "--dangerously-bypass-approvals-and-sandbox", "auto": "--full-auto"},
+        "persona_file": "AGENTS.md",
+        "global_dir": ".codex",
+        "install_unix": "npm install -g @openai/codex",
+        "install_windows": "npm install -g @openai/codex",
+    },
+    "gemini": {
+        "binary": "gemini",
+        "env_var": "GEMINI_CLI_HOME",
+        "config": "none",
+        "model_mode": "flag",
+        "model_optional": True,
+        "providers": ["google"],
+        "default_provider": "google",
+        "prompt_flag": "-p",
+        "resume_flag": "--resume",
+        "continue_flag": ["--resume", "latest"],
+        "model_flag": "--model",
+        "permission_flags": {"bypass": "--yolo", "auto": "--approval-mode=auto_edit"},
+        "persona_file": ".gemini/GEMINI.md",
+        "global_dir": ".gemini",
+        "install_unix": "npm install -g @google/gemini-cli",
+        "install_windows": "npm install -g @google/gemini-cli",
+    },
+    "opencode": {
+        "binary": "opencode",
+        "env_var": "OPENCODE_CONFIG_DIR",
+        "config": "none",
+        "model_mode": "flag",
+        "model_optional": True,
+        "prompt_flag": "run",
+        "resume_flag": "--session",
+        "continue_flag": "--continue",
+        "model_flag": "--model",
+        "permission_flags": {},
+        "persona_file": "AGENTS.md",
+        "global_dir": ".config/opencode",
+        "install_unix": "curl -fsSL https://opencode.ai/install | bash",
+        "install_windows": "npm install -g opencode-ai",
+    },
 }
 
 # A provider is an LLM subscription / API account. Fields:
@@ -328,9 +380,10 @@ DEFAULT_PROVIDERS = {
     },
     "openai": {
         "key_env": "OPENAI_API_KEY",
+        "login": True,
         "kimi_catalog": "openai",
-        "default_model": "gpt-5.5",
-        "note": "no Anthropic-compatible endpoint: use with kimi, or add a proxy URL",
+        "default_model": "gpt-5.4",
+        "note": "OpenAI API or ChatGPT login (codex, kimi, opencode, or a proxy URL)",
         "docs": "https://platform.openai.com/docs",
     },
 }
@@ -1171,6 +1224,7 @@ def write_persona(plan):
     if not persona:
         return
     pf = plan["env_dir"] / (plan["rt"].get("persona_file") or "AGENTS.md")
+    pf.parent.mkdir(parents=True, exist_ok=True)
     src = Path(persona).expanduser()
     if src.is_file():
         src = src.resolve()
@@ -1997,7 +2051,8 @@ def launch_command(plan, prompt=None, resume=None, cont=False, model=None, extra
     rt = plan["rt"]
     cmd = [rt["binary"]]
     if cont and rt.get("continue_flag"):
-        cmd.append(rt["continue_flag"])
+        cf = rt["continue_flag"]
+        cmd.extend(cf if isinstance(cf, (list, tuple)) else [cf])
     elif resume is not None and rt.get("resume_flag"):
         cmd.append(rt["resume_flag"])
         if isinstance(resume, str):
