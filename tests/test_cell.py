@@ -2603,3 +2603,67 @@ class UiTests(FakeHome):
                 os.environ["DISPLAY"] = old_disp
         self.assertEqual(opened, [state.url()])
         self.assertTrue(opened[0].startswith("http://127.0.0.1:4420/?k="))
+
+
+class StatusLineTests(unittest.TestCase):
+    def test_format_statusline_shows_model_context_and_rate_limits(self):
+        now = 1700000000
+        payload = {
+            "model": {"display_name": "Opus 5.5"},
+            "context_window": {"used_percentage": 24.4},
+            "rate_limits": {
+                "five_hour": {"used_percentage": 34, "resets_at": now + 2 * 3600 + 15 * 60},
+                "seven_day": {"used_percentage": 78, "resets_at": now + 3 * 86400},
+            },
+        }
+        plain = cell.format_statusline(payload, "max", color=False, now=now)
+        self.assertEqual(plain, "max · Opus 5.5 · ctx 24% · 5h 34% (2h15m) · 7d 78% (3d)")
+
+        colored = cell.format_statusline(payload, "max", color=True, now=now)
+        self.assertIn("\x1b[38;2;255;218;54m7d 78%\x1b[0m", colored, "70-89% highlights amber")
+
+        minimal = cell.format_statusline({"model": {"display_name": "Sonnet"}}, "max", color=False)
+        self.assertEqual(minimal, "max · Sonnet")
+
+    def test_cmd_statusline_handles_bad_stdin_quietly(self):
+        old_in = sys.stdin
+        buf = io.StringIO()
+        try:
+            sys.stdin = io.StringIO("not-json")
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cell.cmd_statusline(Namespace(name="max"), {}), 0)
+            self.assertEqual(buf.getvalue(), "")
+        finally:
+            sys.stdin = old_in
+
+    def test_planned_settings_wires_statusline_without_overwriting_custom(self):
+        plan = {
+            "name": "max", "model": "opus", "permissions": "", "settings_env": {},
+            "hooks": {}, "rt": {"model_mode": "settings"},
+        }
+        new, meta = cell.planned_settings(plan, {}, {}, {})
+        self.assertTrue(meta["managed_statusline"])
+        self.assertEqual(new["statusLine"]["type"], "command")
+        self.assertIn("statusline --name max", new["statusLine"]["command"])
+
+        custom = {"statusLine": {"type": "command", "command": "/my/custom.sh"}}
+        kept, meta2 = cell.planned_settings(plan, {}, custom, {})
+        self.assertFalse(meta2["managed_statusline"])
+        self.assertEqual(kept["statusLine"]["command"], "/my/custom.sh")
+
+    def test_ensure_agy_usage_indicators_seeds_once_and_respects_user_choice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = {"binary": "agy", "home": tmp}
+            cfg_file = Path(tmp) / "antigravity-cli" / "settings.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"model": "Gemini Neon (High)"}) + "\n")
+            cell.ensure_agy_usage_indicators(rt)
+            data = json.loads(cfg_file.read_text())
+            self.assertEqual(data["usageIndicators"], ["context", "quota", "reset"])
+            self.assertEqual(data["model"], "Gemini Neon (High)")
+
+            # User turns them off -> cell must not turn them back on
+            data["usageIndicators"] = []
+            cfg_file.write_text(json.dumps(data) + "\n")
+            cell.ensure_agy_usage_indicators(rt)
+            self.assertEqual(json.loads(cfg_file.read_text())["usageIndicators"], [])

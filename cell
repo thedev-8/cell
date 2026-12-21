@@ -1358,9 +1358,15 @@ def planned_settings(plan, cfg, existing: dict, meta: dict):
     else:
         s.pop("hooks", None)
 
+    managed_statusline = False
+    if "statusLine" not in s or meta.get("managed_statusline"):
+        s["statusLine"] = {"type": "command", "command": statusline_command(plan["name"]), "padding": 1}
+        managed_statusline = True
+
     meta_updates = {
         "managed_env": sorted(plan["settings_env"]),
         "managed_hooks": managed_hooks,
+        "managed_statusline": managed_statusline,
         "model": plan["model"],
         "permissions": plan["permissions"],
     }
@@ -1753,6 +1759,121 @@ def write_cli_plugin(plan, cfg):
                 shutil.copytree(src, d / "skills" / name)
     except OSError as e:
         warn(f"could not update cell's plugin in {d}: {e}")
+    ensure_agy_usage_indicators(rt)
+
+
+def ensure_agy_usage_indicators(rt: dict):
+    """Turn on Antigravity's built-in bottom usage bar (context, quota, reset)
+    once when unset; leave the user's choice alone if they later change or clear it."""
+    if rt.get("binary") != "agy" or not rt.get("home"):
+        return
+    p = Path(str(rt["home"])).expanduser() / "antigravity-cli" / "settings.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or "usageIndicators" in data:
+        return
+    data["usageIndicators"] = ["context", "quota", "reset"]
+    try:
+        arm_write(p, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def statusline_command(name: str = "") -> str:
+    """Command Claude Code runs to render cell's bottom status bar."""
+    argv = [sys.executable, str(Path(__file__).resolve()), "statusline"]
+    if name:
+        argv += ["--name", name]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+
+
+def _fmt_reset_in(resets_at, *, now=None) -> str:
+    """Format a reset timestamp (epoch seconds or ISO-8601) as '2h15m' or '45m'."""
+    if resets_at is None or resets_at == "":
+        return ""
+    cur = time.time() if now is None else float(now)
+    ts = None
+    if isinstance(resets_at, (int, float)):
+        ts = float(resets_at)
+    elif isinstance(resets_at, str):
+        try:
+            ts = float(resets_at)
+        except ValueError:
+            with contextlib.suppress(ValueError):
+                dt = datetime.datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+                ts = dt.timestamp()
+    if ts is None:
+        return ""
+    rem = int(round(ts - cur))
+    if rem <= 0:
+        return ""
+    mins = (rem + 59) // 60
+    days, rem_m = divmod(mins, 1440)
+    hours, rem_m = divmod(rem_m, 60)
+    if days:
+        return f"{days}d{hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h{rem_m:02d}m" if rem_m else f"{hours}h"
+    return f"{rem_m}m"
+
+
+def _color_pct(label: str, pct: float, *, color: bool) -> str:
+    s = f"{label} {round(pct):.0f}%"
+    if not color:
+        return s
+    if pct >= 90:
+        return f"\x1b[38;2;255;123;102m{s}\x1b[0m"
+    if pct >= 70:
+        return f"\x1b[38;2;255;218;54m{s}\x1b[0m"
+    return s
+
+
+def format_statusline(payload: dict, name: str = "", *, color: bool = False, now=None) -> str:
+    """Turn Claude Code's statusLine JSON payload into one short bottom-bar line."""
+    if not isinstance(payload, dict):
+        return ""
+    parts = []
+    if name:
+        parts.append(f"\x1b[1m\x1b[38;2;255;148;20m{name}\x1b[0m" if color else name)
+    model_obj = payload.get("model")
+    if isinstance(model_obj, dict):
+        m = str(model_obj.get("display_name") or model_obj.get("id") or "").strip()
+        if m:
+            parts.append(m)
+    elif isinstance(model_obj, str) and model_obj.strip():
+        parts.append(model_obj.strip())
+
+    ctx = payload.get("context_window")
+    if isinstance(ctx, dict) and isinstance(ctx.get("used_percentage"), (int, float)):
+        parts.append(_color_pct("ctx", float(ctx["used_percentage"]), color=color))
+
+    rl = payload.get("rate_limits")
+    if isinstance(rl, dict):
+        for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+            bucket = rl.get(key)
+            if isinstance(bucket, dict) and isinstance(bucket.get("used_percentage"), (int, float)):
+                seg = _color_pct(label, float(bucket["used_percentage"]), color=color)
+                rem = _fmt_reset_in(bucket.get("resets_at"), now=now)
+                if rem:
+                    seg += f" ({rem})"
+                parts.append(seg)
+    return " · ".join(parts)
+
+
+def cmd_statusline(args, cfg):
+    """Render one status-bar line for Claude Code from JSON piped on stdin."""
+    try:
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError):
+        return 0
+    use_color = not bool(os.environ.get("NO_COLOR")) and os.environ.get("TERM", "").lower() != "dumb"
+    line = format_statusline(data, getattr(args, "name", "") or "", color=use_color)
+    if line:
+        print(line)
+    return 0
 
 
 def bridge_instance(cfg, runtime: str, cwd: Path, runtimes):
@@ -12369,6 +12490,9 @@ def build_parser():
     sp.add_argument("runtime")
     sp.add_argument("event")
 
+    sp = sub.add_parser("statusline")            # Claude Code pipes session + subscription rate limits here
+    sp.add_argument("--name", default="")
+
     sp = sub.add_parser("templates", help="persona templates")
     sp.add_argument("action", nargs="?", default="list", choices=["list", "show"])
     sp.add_argument("name", nargs="?")
@@ -12519,8 +12643,8 @@ COMMANDS = {
     "clean": cmd_clean, "import": cmd_import, "init": cmd_init, "voice": cmd_voice,
     "learn": cmd_learn, "plugins": cmd_plugins, "vault": cmd_vault,
     "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "howto": cmd_howto,
-    "update": cmd_update, "hook-bridge": cmd_hook_bridge, "mcp": cmd_mcp,
-    "usage": cmd_usage, "switch": cmd_switch, "ui": cmd_ui,
+    "update": cmd_update, "hook-bridge": cmd_hook_bridge, "statusline": cmd_statusline,
+    "mcp": cmd_mcp, "usage": cmd_usage, "switch": cmd_switch, "ui": cmd_ui,
 }
 
 
