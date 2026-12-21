@@ -59,7 +59,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 
 
 class CellError(Exception):
@@ -518,6 +518,118 @@ def note(msg: str):
 
 def tty() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+# --------------------------------------------------------------------------
+# Terminal logo banner (half-block Unicode + 24-bit ANSI, transparent bg)
+# --------------------------------------------------------------------------
+
+_LOGO_PALETTE = {
+    ".": None,                # transparent: terminal wallpaper shows through
+    "K": (8, 6, 8),           # pitch black slit pupil
+    "R": (168, 34, 8),        # deep ember red-orange
+    "O": (235, 86, 14),       # blazing fire orange
+    "A": (255, 148, 20),      # molten amber-orange
+    "Y": (255, 218, 54),      # incandescent yellow
+    "W": (255, 252, 232),     # white-hot core glow
+}
+_LOGO_ROWS = (
+    ".....ROOOR.....",
+    "...ROAAYAAOR...",
+    "..OAYYWKWYYAO..",
+    ".OAYWWKKKWWYAO.",
+    "ROAYWWKKKWWYAOR",
+    "ROAYWWKKKWWYAOR",
+    ".OAYWWKKKWWYAO.",
+    "..OAYYWKWYYAO..",
+    "...ROAAYAAOR...",
+    ".....ROOOR.....",
+)
+_BANNER_SKIP_FLAGS = {"-p", "--print", "--prompt", "--version", "-v", "-V", "--help", "-h"}
+
+
+def _banner_enabled(stream=None) -> bool:
+    """True only in an interactive color terminal (skipped in pipes/scripts/NO_COLOR)."""
+    out = sys.stdout if stream is None else stream
+    if os.environ.get("NO_COLOR") or os.environ.get("CELL_NO_BANNER"):
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    return bool(getattr(out, "isatty", lambda: False)())
+
+
+def _short_cwd(path: Path) -> str:
+    home = Path.home()
+    try:
+        rel = path.resolve().relative_to(home.resolve())
+        return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+    except ValueError:
+        return str(path)
+
+
+def _render_logo_lines() -> list[str]:
+    rst = "\x1b[0m"
+    fg = lambda c: f"\x1b[38;2;{c[0]};{c[1]};{c[2]}m"
+    bg = lambda c: f"\x1b[48;2;{c[0]};{c[1]};{c[2]}m"
+    lines = []
+    for y in range(0, len(_LOGO_ROWS), 2):
+        top_row, bot_row = _LOGO_ROWS[y], _LOGO_ROWS[y + 1]
+        out = []
+        for tc, bc in zip(top_row, bot_row):
+            t, b = _LOGO_PALETTE[tc], _LOGO_PALETTE[bc]
+            if t is None and b is None:
+                out.append(" ")
+            elif t is not None and b is None:
+                out.append(f"{fg(t)}▀{rst}")
+            elif t is None and b is not None:
+                out.append(f"{fg(b)}▄{rst}")
+            elif t == b:
+                out.append(f"{fg(t)}█{rst}")
+            else:
+                out.append(f"{fg(t)}{bg(b)}▀{rst}")
+        lines.append("".join(out))
+    return lines
+
+
+def render_banner(subtitle: str = "", cwd=None, *, color=None) -> str:
+    """Render the 5-line pixel-art logo banner alongside version, subtitle, and folder."""
+    use_color = _banner_enabled() if color is None else color
+    where = _short_cwd(cwd if cwd is not None else Path.cwd())
+    if not use_color:
+        tail = f" · {subtitle}" if subtitle else ""
+        return f"── {APP} v{VERSION}{tail} ── {where}"
+    rst = "\x1b[0m"
+    title = f"\x1b[1m\x1b[38;2;255;148;20m{APP} {VERSION}{rst}"
+    dim = "\x1b[38;2;156;163;175m"
+    info = [title]
+    if subtitle:
+        info.append(f"{dim}{subtitle}{rst}")
+    info.append(f"{dim}{where}{rst}")
+    art = _render_logo_lines()
+    rows = []
+    for i, line in enumerate(art):
+        right = info[i] if i < len(info) else ""
+        rows.append(f"  {line}    {right}" if right else f"  {line}")
+    return "\n" + "\n".join(rows) + "\n"
+
+
+def print_banner(subtitle: str = "", cwd=None) -> bool:
+    """Print the colored logo banner when stdout is a color TTY; return True if printed."""
+    if not _banner_enabled():
+        return False
+    print(render_banner(subtitle, cwd, color=True))
+    return True
+
+
+def _interactive_launch(prompt, extra) -> bool:
+    """False for one-shot print/version/help invocations where stdout should stay bare."""
+    if prompt:
+        return False
+    for tok in extra or ():
+        s = str(tok)
+        if s in _BANNER_SKIP_FLAGS or s.startswith(("--print=", "--prompt=", "--output-format")):
+            return False
+    return True
 
 
 def confirm(prompt: str, assume_yes: bool = False) -> bool:
@@ -2266,6 +2378,10 @@ def cmd_run(args, cfg):
     fresh, copied = write_instance(plan, cfg, cwd)
     ensure_plugins(plan, cfg)
     cmd, env = launch_command(plan, prompt, resume, args.cont, args.model, extra)
+    if _interactive_launch(prompt, extra):
+        sub = " · ".join(x for x in (plan["name"], plan["runtime"],
+                                     args.model or plan["model"] or plan["provider"]) if x)
+        print_banner(sub, cwd)
     for w in plan["warnings"]:
         warn(w)
     if fresh:
@@ -3529,6 +3645,7 @@ def cmd_templates(args, cfg):
 
 
 def cmd_status(args, cfg):
+    print_banner("status", Path.cwd())
     print(f"config      {config_path()}{'' if config_path().exists() else '  (not created yet: cell init)'}")
     print(f"version     {APP} v{VERSION}")
     print(f"blueprints  {len(cfg.get('blueprints', {}))}   keys {len(cfg.get('keys', {}))}   "
@@ -3840,7 +3957,8 @@ def cmd_import(args, cfg):
 
 
 def cmd_init(args, cfg):
-    print(f"── {APP} v{VERSION} first-time setup ──")
+    if not print_banner("first-time setup", Path.cwd()):
+        print(f"── {APP} v{VERSION} first-time setup ──")
     existed = config_path().exists()
     if not existed:
         save_config(cfg)
@@ -7656,8 +7774,10 @@ def _learn_list(cfg, state):
 def interactive(cfg):
     while True:
         cfg = load_config()
-        print(f"\n── {APP} v{VERSION} ─────────────────────────────── {Path.cwd()}")
         bps = sorted(cfg.get("blueprints", {}).items())
+        sub = f"{len(bps)} blueprint{'s' if len(bps) != 1 else ''}" if bps else "no blueprints yet"
+        if not print_banner(sub, Path.cwd()):
+            print(f"\n── {APP} v{VERSION} ─────────────────────────────── {Path.cwd()}")
         here = {i["name"] for i in find_instances(Path.cwd(), get_runtimes(cfg))}
         if not bps:
             print("  (no blueprints yet — press a)")

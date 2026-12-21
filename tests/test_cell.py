@@ -1492,5 +1492,59 @@ class SharedHomeRuntimeTests(FakeHome):
         self.assertNotIn("c2", cell.learn_state().get("seen", {}), "nothing was read, so it can be read later")
 
 
+class BannerTests(unittest.TestCase):
+    def test_render_banner_color_and_plain(self):
+        colored = cell.render_banner("max · claude · opus", Path.home() / "work" / "cell", color=True)
+        self.assertIn(f"{cell.APP} {cell.VERSION}", colored)
+        self.assertIn("max · claude · opus", colored)
+        self.assertIn("~/work/cell", colored)
+        self.assertIn("\x1b[38;2;", colored)
+        art_lines = [ln for ln in colored.splitlines() if ln.strip()]
+        self.assertEqual(len(art_lines), 5, "10 pixel rows pack into 5 half-block terminal rows")
+
+        plain = cell.render_banner("first-time setup", Path.home() / "work" / "cell", color=False)
+        self.assertNotIn("\x1b[", plain)
+        self.assertIn(f"{cell.APP} v{cell.VERSION}", plain)
+        self.assertIn("first-time setup", plain)
+
+    def test_banner_enabled_respects_tty_and_env(self):
+        class FakeStream:
+            def __init__(self, is_tty):
+                self._t = is_tty
+            def isatty(self):
+                return self._t
+
+        saved = {k: os.environ.get(k) for k in ("NO_COLOR", "CELL_NO_BANNER", "TERM")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ["TERM"] = "xterm-256color"
+            self.assertTrue(cell._banner_enabled(FakeStream(True)))
+            self.assertFalse(cell._banner_enabled(FakeStream(False)))
+            os.environ["NO_COLOR"] = "1"
+            self.assertFalse(cell._banner_enabled(FakeStream(True)))
+            os.environ.pop("NO_COLOR", None)
+            os.environ["CELL_NO_BANNER"] = "1"
+            self.assertFalse(cell._banner_enabled(FakeStream(True)))
+            os.environ.pop("CELL_NO_BANNER", None)
+            os.environ["TERM"] = "dumb"
+            self.assertFalse(cell._banner_enabled(FakeStream(True)))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_interactive_launch_skips_oneshot_and_info_flags(self):
+        self.assertTrue(cell._interactive_launch(None, []))
+        self.assertTrue(cell._interactive_launch(None, ["-c"]))
+        self.assertFalse(cell._interactive_launch("explain this", []))
+        self.assertFalse(cell._interactive_launch(None, ["-p", "hi"]))
+        self.assertFalse(cell._interactive_launch(None, ["--print=hi"]))
+        self.assertFalse(cell._interactive_launch(None, ["--version"]))
+        self.assertFalse(cell._interactive_launch(None, ["--help"]))
+
+
 if __name__ == "__main__":
     unittest.main()
