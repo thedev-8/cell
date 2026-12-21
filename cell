@@ -533,18 +533,62 @@ _LOGO_PALETTE = {
     "Y": (255, 218, 54),      # incandescent yellow
     "W": (255, 252, 232),     # white-hot core glow
 }
-_LOGO_ROWS = (
-    ".....ROOOR.....",
-    "...ROAAYAAOR...",
-    "..OAYYWKWYYAO..",
-    ".OAYWWKKKWWYAO.",
-    "ROAYWWKKKWWYAOR",
-    "ROAYWWKKKWWYAOR",
-    ".OAYWWKKKWWYAO.",
-    "..OAYYWKWYYAO..",
-    "...ROAAYAAOR...",
-    ".....ROOOR.....",
+_LOGO_FRAMES = (
+    # 0: wide open
+    (
+        ".....ROOOR.....",
+        "...ROAAYAAOR...",
+        "..OAYYWKWYYAO..",
+        ".OAYWWKKKWWYAO.",
+        "ROAYWWKKKWWYAOR",
+        "ROAYWWKKKWWYAOR",
+        ".OAYWWKKKWWYAO.",
+        "..OAYYWKWYYAO..",
+        "...ROAAYAAOR...",
+        ".....ROOOR.....",
+    ),
+    # 1: half-closed
+    (
+        "...............",
+        "....RROOORR....",
+        "..ROAAYKYAAOR..",
+        ".OAYWWKKKWWYAO.",
+        "ROAYWWKKKWWYAOR",
+        "ROAYWWKKKWWYAOR",
+        ".OAYWWKKKWWYAO.",
+        "..ROAAYKYAAOR..",
+        "....RROOORR....",
+        "...............",
+    ),
+    # 2: narrow slit
+    (
+        "...............",
+        "...............",
+        "...RRROOORRR...",
+        ".ROOAYYKYAAOOR.",
+        "ROAYWWKKKWWYAOR",
+        "ROAYWWKKKWWYAOR",
+        ".ROOAYYKYAAOOR.",
+        "...RRROOORRR...",
+        "...............",
+        "...............",
+    ),
+    # 3: shut (smoldering ember crease)
+    (
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        ".RRROOAAAOORRR.",
+        ".RROOOOOOOOORR.",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+    ),
 )
+_LOGO_ROWS = _LOGO_FRAMES[0]
+_LOGO_BLINK_SEQ = ((0, 0.20), (1, 0.08), (2, 0.07), (3, 0.14), (2, 0.07), (1, 0.08), (0, 0.0))
 _BANNER_SKIP_FLAGS = {"-p", "--print", "--prompt", "--version", "-v", "-V", "--help", "-h"}
 
 
@@ -567,13 +611,13 @@ def _short_cwd(path: Path) -> str:
         return str(path)
 
 
-def _render_logo_lines() -> list[str]:
+def _render_logo_lines(rows=_LOGO_ROWS) -> list[str]:
     rst = "\x1b[0m"
     fg = lambda c: f"\x1b[38;2;{c[0]};{c[1]};{c[2]}m"
     bg = lambda c: f"\x1b[48;2;{c[0]};{c[1]};{c[2]}m"
     lines = []
-    for y in range(0, len(_LOGO_ROWS), 2):
-        top_row, bot_row = _LOGO_ROWS[y], _LOGO_ROWS[y + 1]
+    for y in range(0, len(rows), 2):
+        top_row, bot_row = rows[y], rows[y + 1]
         out = []
         for tc, bc in zip(top_row, bot_row):
             t, b = _LOGO_PALETTE[tc], _LOGO_PALETTE[bc]
@@ -591,13 +635,8 @@ def _render_logo_lines() -> list[str]:
     return lines
 
 
-def render_banner(subtitle: str = "", cwd=None, *, color=None) -> str:
-    """Render the 5-line pixel-art logo banner alongside version, subtitle, and folder."""
-    use_color = _banner_enabled() if color is None else color
+def _banner_rows(subtitle: str, cwd, frame: int = 0) -> list[str]:
     where = _short_cwd(cwd if cwd is not None else Path.cwd())
-    if not use_color:
-        tail = f" · {subtitle}" if subtitle else ""
-        return f"── {APP} v{VERSION}{tail} ── {where}"
     rst = "\x1b[0m"
     title = f"\x1b[1m\x1b[38;2;255;148;20m{APP} {VERSION}{rst}"
     dim = "\x1b[38;2;156;163;175m"
@@ -605,19 +644,55 @@ def render_banner(subtitle: str = "", cwd=None, *, color=None) -> str:
     if subtitle:
         info.append(f"{dim}{subtitle}{rst}")
     info.append(f"{dim}{where}{rst}")
-    art = _render_logo_lines()
+    art = _render_logo_lines(_LOGO_FRAMES[frame])
     rows = []
     for i, line in enumerate(art):
         right = info[i] if i < len(info) else ""
         rows.append(f"  {line}    {right}" if right else f"  {line}")
-    return "\n" + "\n".join(rows) + "\n"
+    return rows
 
 
-def print_banner(subtitle: str = "", cwd=None) -> bool:
-    """Print the colored logo banner when stdout is a color TTY; return True if printed."""
-    if not _banner_enabled():
+def render_banner(subtitle: str = "", cwd=None, *, color=None, frame: int = 0) -> str:
+    """Render the 5-line pixel-art logo banner alongside version, subtitle, and folder."""
+    use_color = _banner_enabled() if color is None else color
+    where = _short_cwd(cwd if cwd is not None else Path.cwd())
+    if not use_color:
+        tail = f" · {subtitle}" if subtitle else ""
+        return f"── {APP} v{VERSION}{tail} ── {where}"
+    return "\n" + "\n".join(_banner_rows(subtitle, cwd, frame=frame)) + "\n"
+
+
+def print_banner(subtitle: str = "", cwd=None, *, blink: bool = True, stream=None, _sleep=time.sleep) -> bool:
+    """Print the colored logo banner when stdout is a color TTY; blink once slowly by default."""
+    out = sys.stdout if stream is None else stream
+    if not _banner_enabled(out):
         return False
-    print(render_banner(subtitle, cwd, color=True))
+    if not blink or os.environ.get("CELL_NO_BLINK"):
+        out.write(render_banner(subtitle, cwd, color=True) + "\n")
+        out.flush()
+        return True
+    frames = [_banner_rows(subtitle, cwd, frame=i) for i in range(len(_LOGO_FRAMES))]
+    n = len(frames[0])
+    out.write("\x1b[?25l\n")
+    try:
+        drawn = False
+        for idx, delay in _LOGO_BLINK_SEQ:
+            if drawn:
+                out.write(f"\x1b[{n}A")
+            out.write("".join(f"\r{row}\x1b[K\n" for row in frames[idx]))
+            out.flush()
+            drawn = True
+            if delay > 0:
+                _sleep(delay)
+        out.write("\n")
+    except KeyboardInterrupt:
+        if drawn:
+            out.write(f"\x1b[{n}A")
+        out.write("".join(f"\r{row}\x1b[K\n" for row in frames[0]) + "\n")
+        raise
+    finally:
+        out.write("\x1b[?25h")
+        out.flush()
     return True
 
 
@@ -7772,12 +7847,14 @@ def _learn_list(cfg, state):
 # --------------------------------------------------------------------------
 
 def interactive(cfg):
+    first = True
     while True:
         cfg = load_config()
         bps = sorted(cfg.get("blueprints", {}).items())
         sub = f"{len(bps)} blueprint{'s' if len(bps) != 1 else ''}" if bps else "no blueprints yet"
-        if not print_banner(sub, Path.cwd()):
+        if not print_banner(sub, Path.cwd(), blink=first):
             print(f"\n── {APP} v{VERSION} ─────────────────────────────── {Path.cwd()}")
+        first = False
         here = {i["name"] for i in find_instances(Path.cwd(), get_runtimes(cfg))}
         if not bps:
             print("  (no blueprints yet — press a)")

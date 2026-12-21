@@ -1545,6 +1545,59 @@ class BannerTests(unittest.TestCase):
         self.assertFalse(cell._interactive_launch(None, ["--version"]))
         self.assertFalse(cell._interactive_launch(None, ["--help"]))
 
+    def test_print_banner_blinks_in_place_and_restores_cursor(self):
+        class FakeTTY:
+            def __init__(self):
+                self.buf = []
+            def isatty(self):
+                return True
+            def write(self, s):
+                self.buf.append(s)
+            def flush(self):
+                pass
+            def text(self):
+                return "".join(self.buf)
+
+        saved = {k: os.environ.get(k) for k in ("NO_COLOR", "CELL_NO_BANNER", "CELL_NO_BLINK", "TERM")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ["TERM"] = "xterm-256color"
+            out = FakeTTY()
+            sleeps = []
+            self.assertTrue(cell.print_banner("status", Path.home() / "work" / "cell",
+                                              blink=True, stream=out, _sleep=sleeps.append))
+            txt = out.text()
+            self.assertIn("\x1b[?25l", txt, "hides cursor during blink")
+            self.assertTrue(txt.endswith("\x1b[?25h"), "always restores cursor")
+            self.assertEqual(txt.count("\x1b[5A"), len(cell._LOGO_BLINK_SEQ) - 1, "redraws each subsequent frame in place")
+            self.assertEqual(len(sleeps), len(cell._LOGO_BLINK_SEQ) - 1)
+
+            # Opt-out via CELL_NO_BLINK prints static banner without cursor move or sleep
+            os.environ["CELL_NO_BLINK"] = "1"
+            out2 = FakeTTY()
+            sleeps2 = []
+            self.assertTrue(cell.print_banner("status", Path.home() / "work" / "cell",
+                                              blink=True, stream=out2, _sleep=sleeps2.append))
+            self.assertEqual(sleeps2, [])
+            self.assertNotIn("\x1b[5A", out2.text())
+
+            # Ctrl+C mid-blink still restores cursor cleanly
+            os.environ.pop("CELL_NO_BLINK", None)
+            out3 = FakeTTY()
+            def abort(_):
+                raise KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                cell.print_banner("status", Path.home() / "work" / "cell",
+                                  blink=True, stream=out3, _sleep=abort)
+            self.assertTrue(out3.text().endswith("\x1b[?25h"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
