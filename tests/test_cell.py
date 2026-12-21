@@ -1652,5 +1652,117 @@ class HowtoTests(unittest.TestCase):
                     os.environ["CELL_HOME"] = old
 
 
+class UpdateTests(unittest.TestCase):
+    def test_version_compare_and_release_parse(self):
+        self.assertTrue(cell._is_newer("2.10.0", "2.9.1"))
+        self.assertTrue(cell._is_newer("2.11.0", "2.10.0"))
+        self.assertTrue(cell._is_newer("3.0.0", "2.99.9"))
+        self.assertFalse(cell._is_newer("2.11.0", "2.11.0"))
+        self.assertFalse(cell._is_newer("2.9.9", "2.10.0"))
+
+        sample = '#!/usr/bin/env python3\nAPP = "cell"\nVERSION = "9.1.2"\nWHATS_NEW = "Faster startup"\n'
+        self.assertEqual(cell._extract_release_info(sample), ("9.1.2", "Faster startup"))
+        self.assertIsNone(cell._extract_release_info("<html>404 Not Found</html>"))
+
+    def test_notify_skip_persists_until_newer_version_and_accept_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("CELL_HOME")
+            old_no = os.environ.get("CELL_NO_UPDATE_CHECK")
+            old_tty = cell.tty
+            os.environ["CELL_HOME"] = tmp
+            os.environ.pop("CELL_NO_UPDATE_CHECK", None)
+            cell.tty = lambda: True
+            try:
+                now = int(time.time())
+                cell.save_update_state({
+                    "checked_at": now,
+                    "latest": "9.0.0",
+                    "notes": "Big speed boost",
+                    "skipped": "",
+                    "disabled": False,
+                })
+                # User presses 'n' -> skipped once, does NOT prompt again for 9.0.0
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    res1 = cell.maybe_notify_update(_input=lambda _: "n", _spawn=lambda: None)
+                self.assertEqual(res1, "skipped")
+                self.assertIn("9.0.0", buf.getvalue())
+                self.assertIn("Big speed boost", buf.getvalue())
+
+                prompts = []
+                res2 = cell.maybe_notify_update(_input=lambda p: prompts.append(p) or "n", _spawn=lambda: None)
+                self.assertEqual(res2, "none")
+                self.assertEqual(prompts, [], "skipped version must not pop up again")
+
+                # A newer version 9.1.0 arrives -> pops up again; user presses 'y' -> updates
+                st = cell.load_update_state()
+                st["latest"] = "9.1.0"
+                st["notes"] = "Even better"
+                cell.save_update_state(st)
+                applied = []
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    res3 = cell.maybe_notify_update(
+                        _input=lambda _: "y",
+                        _apply=lambda: (applied.append(True) or ("9.1.0", "Even better", Path("/tmp/cell"))),
+                        _spawn=lambda: None,
+                    )
+                self.assertEqual(res3, "updated")
+                self.assertEqual(applied, [True])
+                self.assertIn("9.1.0", buf2.getvalue())
+
+                # Turning off via cmd_update --off suppresses prompts
+                cell.cmd_update(Namespace(check=False, check_bg=False, off=True, on=False, yes=False, force=False), {})
+                self.assertEqual(cell.maybe_notify_update(_input=lambda _: "y", _spawn=lambda: None), "off")
+                cell.cmd_update(Namespace(check=False, check_bg=False, off=False, on=True, yes=False, force=False), {})
+                self.assertFalse(cell.load_update_state().get("disabled"))
+            finally:
+                cell.tty = old_tty
+                if old_home is None:
+                    os.environ.pop("CELL_HOME", None)
+                else:
+                    os.environ["CELL_HOME"] = old_home
+                if old_no is not None:
+                    os.environ["CELL_NO_UPDATE_CHECK"] = old_no
+
+    def test_apply_update_validates_and_replaces_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("CELL_HOME")
+            os.environ["CELL_HOME"] = tmp
+            try:
+                target = Path(tmp) / "cell"
+                target.write_text('#!/usr/bin/env python3\nAPP = "cell"\nVERSION = "1.0.0"\n', encoding="utf-8")
+                os.chmod(target, 0o755)
+
+                # Bad HTML or syntax error must be rejected without touching target
+                with self.assertRaises(cell.CellError):
+                    cell.apply_update(target, _fetch=lambda: "<html>502 Bad Gateway</html>")
+                self.assertIn('VERSION = "1.0.0"', target.read_text())
+
+                with self.assertRaises(cell.CellError):
+                    cell.apply_update(target, _fetch=lambda: '#!/usr/bin/env python3\nAPP = "cell"\nVERSION = "9.0.0"\ndef broken(:\n')
+                self.assertIn('VERSION = "1.0.0"', target.read_text())
+
+                # Valid download replaces atomically and keeps executable bit
+                good = '#!/usr/bin/env python3\nAPP = "cell"\nVERSION = "9.2.0"\nWHATS_NEW = "New stuff"\n'
+                ver, notes, dst = cell.apply_update(target, _fetch=lambda: good)
+                self.assertEqual((ver, notes, dst), ("9.2.0", "New stuff", target.resolve()))
+                self.assertEqual(target.read_text(), good)
+                self.assertTrue(os.access(target, os.X_OK))
+
+                # Inside a git checkout, refuse unless force=True
+                (Path(tmp) / ".git").mkdir()
+                with self.assertRaises(cell.CellError) as cm:
+                    cell.apply_update(target, _fetch=lambda: good)
+                self.assertIn("git pull", str(cm.exception))
+                ver2, _, _ = cell.apply_update(target, force=True, _fetch=lambda: good)
+                self.assertEqual(ver2, "9.2.0")
+            finally:
+                if old_home is None:
+                    os.environ.pop("CELL_HOME", None)
+                else:
+                    os.environ["CELL_HOME"] = old_home
+
+
 if __name__ == "__main__":
     unittest.main()

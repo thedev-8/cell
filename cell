@@ -29,6 +29,7 @@ if sys.version_info < (3, 11):
              f"{sys.version.split()[0]}")
 
 import argparse
+import ast
 import contextlib
 import datetime
 import difflib
@@ -59,7 +60,10 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.10.0"
+VERSION = "2.11.0"
+WHATS_NEW = "Update notifications & 1-key self-update (cell update), built-in /howto guide, blinking eye logo"
+UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
+UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
 
 class CellError(Exception):
@@ -2459,6 +2463,7 @@ def cmd_run(args, cfg):
         sub = " · ".join(x for x in (plan["name"], plan["runtime"],
                                      args.model or plan["model"] or plan["provider"]) if x)
         print_banner(sub, cwd)
+        maybe_notify_update()
     for w in plan["warnings"]:
         warn(w)
     if fresh:
@@ -3527,7 +3532,12 @@ Undo changes to your setup (cell history & cell undo):
     cell undo                           take back the newest change
 
 Cleaning up a folder:
-  cell clean                            delete this folder's env dirs (asks first)"""),
+  cell clean                            delete this folder's env dirs (asks first)
+
+Updating cell:
+  cell update                           check for a newer version & update now
+  cell update --check                   check without updating
+  cell update --off / --on              turn automatic update notices off or on"""),
 
     "tips": ("Best ways to use cell", """\
 1. Always cd into the project folder first:
@@ -3581,6 +3591,251 @@ def cmd_howto(args, cfg):
     print(f"\n── {APP} howto: {title} ──\n")
     print(body)
     print("\nMore topics: cell howto   |   Full guide: cell howto all")
+
+
+# --------------------------------------------------------------------------
+# Self-update & version notifications (GitHub raw file, zero extra infra)
+# --------------------------------------------------------------------------
+
+def update_state_path() -> Path:
+    return config_dir() / "update.json"
+
+
+def load_update_state() -> dict:
+    p = update_state_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_update_state(state: dict):
+    p = update_state_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _parse_version(ver: str) -> tuple:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _is_newer(remote: str, local: str) -> bool:
+    r, l = _parse_version(remote), _parse_version(local)
+    n = max(len(r), len(l))
+    return r + (0,) * (n - len(r)) > l + (0,) * (n - len(l))
+
+
+def _extract_release_info(source: str):
+    """Read VERSION and WHATS_NEW from the top of a cell script. None if invalid."""
+    mv = re.search(r'^VERSION\s*=\s*("[^"\n]+")', source, re.M)
+    if not mv:
+        return None
+    try:
+        ver = ast.literal_eval(mv.group(1))
+    except (SyntaxError, ValueError):
+        return None
+    if not isinstance(ver, str) or not re.fullmatch(r"\d+(?:\.\d+)+", ver):
+        return None
+    notes = ""
+    mn = re.search(r'^WHATS_NEW\s*=\s*("(?:[^"\\\n]|\\.)*")', source, re.M)
+    if mn:
+        try:
+            val = ast.literal_eval(mn.group(1))
+            if isinstance(val, str):
+                notes = val.strip()
+        except (SyntaxError, ValueError):
+            pass
+    return ver, notes
+
+
+def _fetch_remote_release(url: str = UPDATE_URL, timeout: float = 6.0):
+    """Fetch only the header (~4 KB) of cell on GitHub to read VERSION + WHATS_NEW."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"{APP}/{VERSION}",
+        "Range": "bytes=0-4096",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(8192).decode("utf-8", errors="replace")
+    info = _extract_release_info(raw)
+    if info is None:
+        raise CellError("could not read version info from remote release")
+    return info
+
+
+def _fetch_remote_script(url: str = UPDATE_URL, timeout: float = 15.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP}/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(5 * 1024 * 1024 + 1)
+    if len(data) > 5 * 1024 * 1024:
+        raise CellError("remote cell file is unexpectedly large; aborting update")
+    return data.decode("utf-8")
+
+
+def _validate_cell_source(source: str):
+    if not source.startswith("#!/usr/bin/env python3"):
+        raise CellError("downloaded file is not a valid cell script (missing shebang)")
+    if 'APP = "cell"' not in source[:4096]:
+        raise CellError("downloaded file does not look like cell")
+    info = _extract_release_info(source[:8192])
+    if info is None:
+        raise CellError("downloaded file has no valid VERSION")
+    try:
+        compile(source, "cell", "exec")
+    except SyntaxError as e:
+        raise CellError(f"downloaded cell file failed syntax check: {e}")
+    return info
+
+
+def apply_update(target: Path = None, *, force: bool = False, _fetch=_fetch_remote_script):
+    """Download, validate, and atomically replace the running cell binary."""
+    dst = Path(__file__).resolve() if target is None else Path(target).resolve()
+    if (dst.parent / ".git").exists() and not force:
+        raise CellError(f"{dst} is inside a git repo — run 'git pull' there instead, "
+                        f"or run 'cell update --force' to overwrite it")
+    try:
+        source = _fetch()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise CellError(f"could not download update: {e}")
+    new_ver, new_notes = _validate_cell_source(source)
+    mode = (dst.stat().st_mode & 0o777) if dst.exists() else 0o755
+    mode |= 0o700
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".cell-update-", dir=str(dst.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(source)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    except PermissionError:
+        raise CellError(f"no permission to update {dst} — re-run with permissions or install to ~/.local/bin/cell")
+    except OSError as e:
+        raise CellError(f"could not replace {dst}: {e}")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    state = load_update_state()
+    state.update({"checked_at": int(time.time()), "latest": new_ver, "notes": new_notes, "skipped": ""})
+    save_update_state(state)
+    return new_ver, new_notes, dst
+
+
+def _spawn_update_check():
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "update", "--check-bg"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+        )
+    except OSError:
+        pass
+
+
+def _prompt_update(latest: str, notes: str, *, _input=input, _apply=apply_update) -> str:
+    """Show the update notice and act on y (update now) / n (skip version) / Enter (later)."""
+    print(f"Update available: {APP} {VERSION} → {latest}")
+    if notes:
+        print(f"  What's new: {notes}")
+    try:
+        ans = _input("Update now? [y] update now / [n] skip this version / [Enter] later: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "later"
+    if ans in ("y", "yes"):
+        new_ver, _, dst = _apply()
+        print(f"Updated {APP} {VERSION} → {new_ver} ({dst}).")
+        return "updated"
+    if ans in ("n", "no", "skip"):
+        state = load_update_state()
+        state["skipped"] = latest
+        save_update_state(state)
+        print(f"Skipped {APP} {latest} — won't ask again until a newer version comes out.")
+        return "skipped"
+    return "later"
+
+
+def maybe_notify_update(*, _input=input, _apply=apply_update, _spawn=_spawn_update_check) -> str:
+    """Fast, non-blocking update check on interactive runs; prompts only when a new unskipped version is cached."""
+    if os.environ.get("CELL_NO_UPDATE_CHECK") or not tty():
+        return "off"
+    state = load_update_state()
+    if state.get("disabled"):
+        return "off"
+    now = int(time.time())
+    if now - int(state.get("checked_at") or 0) >= UPDATE_INTERVAL:
+        state["checked_at"] = now
+        save_update_state(state)
+        _spawn()
+    latest = str(state.get("latest") or "")
+    skipped = str(state.get("skipped") or "")
+    if latest and _is_newer(latest, VERSION) and (not skipped or _is_newer(latest, skipped)):
+        try:
+            return _prompt_update(latest, str(state.get("notes") or ""), _input=_input, _apply=_apply)
+        except CellError as e:
+            warn(str(e))
+            return "error"
+    return "none"
+
+
+def cmd_update(args, cfg, *, _fetch_info=_fetch_remote_release, _apply=apply_update, _input=input):
+    if getattr(args, "check_bg", False):
+        if os.environ.get("CELL_NO_UPDATE_CHECK"):
+            return 0
+        state = load_update_state()
+        if state.get("disabled"):
+            return 0
+        try:
+            latest, notes = _fetch_info()
+            state.update({"checked_at": int(time.time()), "latest": latest, "notes": notes})
+            save_update_state(state)
+        except (CellError, urllib.error.URLError, TimeoutError, OSError):
+            pass
+        return 0
+    if getattr(args, "off", False):
+        state = load_update_state()
+        state["disabled"] = True
+        save_update_state(state)
+        print("Automatic update checks turned off. Re-enable anytime with: cell update --on")
+        return 0
+    if getattr(args, "on", False):
+        state = load_update_state()
+        state["disabled"] = False
+        state["skipped"] = ""
+        save_update_state(state)
+        print("Automatic update checks turned on.")
+        return 0
+    try:
+        latest, notes = _fetch_info()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise CellError(f"could not check for updates: {e}")
+    state = load_update_state()
+    state.update({"checked_at": int(time.time()), "latest": latest, "notes": notes})
+    save_update_state(state)
+    if not _is_newer(latest, VERSION) and not getattr(args, "force", False):
+        print(f"{APP} {VERSION} is up to date.")
+        return 0
+    if getattr(args, "check", False):
+        print(f"Update available: {APP} {VERSION} → {latest}")
+        if notes:
+            print(f"  What's new: {notes}")
+        print("Run 'cell update' to install it.")
+        return 0
+    force = bool(getattr(args, "force", False))
+    if getattr(args, "yes", False) or not tty():
+        new_ver, _, dst = _apply(force=force)
+        print(f"Updated {APP} {VERSION} → {new_ver} ({dst}).")
+        return 0
+    _prompt_update(latest, notes, _input=_input, _apply=lambda: _apply(force=force))
+    return 0
 
 
 def search_db_path() -> Path:
@@ -4004,6 +4259,7 @@ def cmd_templates(args, cfg):
 
 def cmd_status(args, cfg):
     print_banner("status", Path.cwd())
+    maybe_notify_update()
     print(f"config      {config_path()}{'' if config_path().exists() else '  (not created yet: cell init)'}")
     print(f"version     {APP} v{VERSION}")
     print(f"blueprints  {len(cfg.get('blueprints', {}))}   keys {len(cfg.get('keys', {}))}   "
@@ -8138,6 +8394,8 @@ def interactive(cfg):
         sub = f"{len(bps)} blueprint{'s' if len(bps) != 1 else ''}" if bps else "no blueprints yet"
         if not print_banner(sub, Path.cwd(), blink=first):
             print(f"\n── {APP} v{VERSION} ─────────────────────────────── {Path.cwd()}")
+        if first:
+            maybe_notify_update()
         first = False
         here = {i["name"] for i in find_instances(Path.cwd(), get_runtimes(cfg))}
         if not bps:
@@ -8146,7 +8404,7 @@ def interactive(cfg):
             mark = "•" if name in here else " "
             print(f"  {i} {mark} {name:<14} {bp_label(bp)}")
         print("\n  <n> run    r resume    c continue    l sessions here    f find in past sessions    s show")
-        print("  a add    e edit    d delete    p providers    k keys    o doctor    h howto    q quit")
+        print("  a add    e edit    d delete    p providers    k keys    o doctor    u update    h howto    q quit")
         print("  (r, c, s, e, d take a number too: r2 = resume blueprint 2)")
         try:
             choice = input("\n> ").strip().lower()
@@ -8209,6 +8467,9 @@ def interactive(cfg):
                 cmd_keys(argparse.Namespace(action="list", provider=None, key=None), cfg)
             elif choice == "o":
                 cmd_doctor(None, cfg)
+            elif choice == "u":
+                cmd_update(argparse.Namespace(check=False, check_bg=False, off=False, on=False,
+                                              yes=False, force=False), cfg)
             elif choice in ("h", "?"):
                 cmd_howto(argparse.Namespace(topic=None), cfg)
                 topic = ask("topic (start/daily/memory/keys/tools/safety/tips/all, Enter to go back)")
@@ -8477,6 +8738,14 @@ def build_parser():
     sp = sub.add_parser("howto", help="plain-English guide to cell (aliases: /howto, guide)")
     sp.add_argument("topic", nargs="?", help="start | daily | memory | keys | tools | safety | tips | all")
 
+    sp = sub.add_parser("update", help="check for a newer version of cell and update it")
+    sp.add_argument("--check", action="store_true", help="check without updating")
+    sp.add_argument("--check-bg", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--off", action="store_true", help="turn off automatic update notices")
+    sp.add_argument("--on", action="store_true", help="turn automatic update notices back on")
+    sp.add_argument("-y", "--yes", action="store_true", help="update without asking")
+    sp.add_argument("--force", action="store_true", help="update even if up to date or inside a git checkout")
+
     sub.add_parser("init", help="first-time setup")
     return p
 
@@ -8492,7 +8761,7 @@ COMMANDS = {
     "clean": cmd_clean, "import": cmd_import, "init": cmd_init, "voice": cmd_voice,
     "learn": cmd_learn, "plugins": cmd_plugins, "vault": cmd_vault,
     "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "howto": cmd_howto,
-    "hook-bridge": cmd_hook_bridge,
+    "update": cmd_update, "hook-bridge": cmd_hook_bridge,
 }
 
 

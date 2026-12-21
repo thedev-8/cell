@@ -26,6 +26,7 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 | Find an old conversation | — | `cell sessions --find WORDS`: full-text search over every project's sessions; a `/recall` skill lets the agent look things up itself |
 | Undo a change to your setup | — | `cell history` / `cell undo`: learned rules and edits to guides, tools and seed files are recorded privately; keys never are |
 | Built-in beginner guide | — | `cell howto` (`cell /howto`, `cell guide`, plus `/howto` inside chats): plain-English walkthrough of every feature and best practices |
+| Update notifications | — | `cell update`: checks GitHub silently in the background, tells you what's new, lets you update in one key or skip until the next version |
 
 ## Install
 
@@ -187,6 +188,8 @@ cell show [n] [...]         dry-run of `run`: files, env, command, secrets maske
 cell status                 config path, runtimes, instances here
 cell doctor                 health check: config, runtimes, keys, instances, git
 cell howto [topic]          plain-English guide to every feature & best practices (aliases: /howto, guide; also /howto in chat)
+cell update [--check|--off|--on|-y]
+                            check for a newer cell version & update in place (automatic background notice every 12h)
 cell keys [set|list|remove]          global keys, one per provider (set prompts if no key given)
 cell key <n> [key]                   per-blueprint key
 cell provider [list|add|show|remove]
