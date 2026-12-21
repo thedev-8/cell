@@ -59,7 +59,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 
 
 class CellError(Exception):
@@ -139,6 +139,9 @@ def templates_dir() -> Path:
 #                 env gets, and the hooks below (plugin.json, skills/NAME/SKILL.md, hooks.json)
 #   hook_events   cell hook -> the CLI's event, for the hooks this CLI can run
 #   edit_tools    the CLI's file-writing tools -> the Claude Code tool a hook command expects
+#   memory_file   a rules file inside the project ({name} = blueprint name) for a CLI that
+#                 keeps no memory per folder: cell writes this folder's memory into it on
+#                 every run (how to use it, and its index), with persona_header on top
 #   session_log   the form of the chat logs its hooks name (transcriptPath): "agy". With it
 #                 `cell learn` learns from this CLI's chats too
 DEFAULT_RUNTIMES = {
@@ -197,6 +200,7 @@ DEFAULT_RUNTIMES = {
         "persona_in": "project",
         "persona_header": "---\ntrigger: always_on\n---\n",
         "persona_max_bytes": 24000,
+        "memory_file": ".agents/rules/cell-{name}-memory.md",
         "login_check": ["login", "--status"],
         "sessions_cmd": "agy conversations list",
         "sessions_args": ["conversations", "list", "--sort", "age", "--limit", "0"],
@@ -626,6 +630,7 @@ def bp_label(bp: dict) -> str:
 
 
 PERSONA_MARK = "<!-- cell persona"
+MEMORY_MARK = "<!-- cell memory"
 
 
 def project_persona_file(cwd: Path, rt: dict, name: str):
@@ -998,11 +1003,12 @@ def write_persona(plan):
 
 
 def cell_wrote(path: Path) -> bool:
-    """True for a project persona file that carries cell's mark."""
+    """True for a file in the project (persona copy, memory rules) that carries cell's mark."""
     try:
-        return path.is_file() and not path.is_symlink() and PERSONA_MARK in path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8") if path.is_file() and not path.is_symlink() else ""
     except (OSError, UnicodeDecodeError):
         return False
+    return PERSONA_MARK in text or MEMORY_MARK in text
 
 
 def remove_project_persona(target: Path, cwd: Path):
@@ -1049,6 +1055,116 @@ def write_project_persona(plan, target: Path):
     if cap and size > cap:
         warn(f"the persona is {size} bytes; {rt['binary']} cuts rule files at {cap} bytes, so its end is not read")
     if not present or target.read_text(encoding="utf-8") != text:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# Folder memory for a CLI that keeps none (antigravity)
+# One memory per folder, for every agent cell runs there and for no other
+# folder. Claude Code keeps one for its launch folder inside its env dir
+# (projects/<folder slug>/memory: MEMORY.md is the index, one file per fact),
+# so where a claude env exists that memory is the folder's memory. A folder
+# without one gets <env dir>/memory. The CLI learns of it through a rules
+# file cell writes into the project on every run.
+# --------------------------------------------------------------------------
+
+MEMORY_RULES = """# This folder's memory
+
+You have a persistent memory for this folder, and only for it:
+`{dir}`
+{shared}Memory of other folders is not yours: never read it and never write into it.
+
+How to use it:
+- The index at the end is `MEMORY.md` as it was when this session started: one line per memory. When a line
+  matters for the task, read its file from that directory first. A memory says what was true when it was
+  written: check it against the files before you rely on it.
+- Save a memory when you learn something that changes how you should work in this folder later: a correction or
+  a lasting preference of the user, a decision or fact about this project that its files and git history do not
+  record, a pointer to an outside resource. Do not save task progress, what the repo already shows, or secret
+  values (keys, passwords, tokens).
+- To save: write one file into that directory, `<short-kebab-name>.md`, holding one fact in the form below. Then
+  add one line for it to `MEMORY.md`: `- [Title](file.md) — one-line hook`. Create the directory and `MEMORY.md`
+  when they are missing.
+
+      ---
+      name: <short-kebab-name>
+      description: <one line that tells when this memory matters>
+      metadata:
+        type: user | feedback | project | reference
+      ---
+
+      <the fact; for a feedback or project memory add a "Why:" and a "How to apply:" line>
+
+- Before saving, look for a file that already covers it and update that one. Delete a memory that turned out
+  wrong, together with its line in `MEMORY.md`.
+
+## MEMORY.md
+
+{index}
+"""
+
+
+def project_memory_file(cwd: Path, rt: dict, name: str):
+    """The rules file that carries this folder's memory to a CLI without one
+    of its own. None = this CLI gets none from cell."""
+    if not rt.get("memory_file"):
+        return None
+    return cwd / str(rt["memory_file"]).replace("{name}", name)
+
+
+def folder_memory_dir(cwd: Path, env_dir: Path, runtimes) -> tuple:
+    """(this folder's memory directory, the claude blueprint it is shared
+    with or ''). Several claude envs here: the one whose memory is in use."""
+    def used(inst):
+        try:
+            return (inst["path"] / "projects" / _claude_slug(cwd) / "memory" / "MEMORY.md").stat().st_mtime
+        except OSError:
+            return 0.0
+    claude = [i for i in find_instances(cwd, runtimes) if (runtimes.get(i["runtime"]) or {}).get("config") == "claude"]
+    if not claude:
+        return env_dir / "memory", ""
+    inst = max(claude, key=used)
+    return inst["path"] / "projects" / _claude_slug(cwd) / "memory", inst["name"]
+
+
+def memory_rules(rt: dict, name: str, mem: Path, shared: str) -> str:
+    """The text of the memory rules file: how to use the memory, then its index as it is now."""
+    try:
+        index = (mem / "MEMORY.md").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        index = ""
+    head = (f"{rt.get('persona_header') or ''}{MEMORY_MARK} '{name}': written by cell on every 'cell run'. "
+            f"Do not edit it: change the memory files instead. -->\n\n")
+    both = (f"It is shared with Claude Code in this folder (blueprint '{shared}'): the same files, so what one of "
+            f"you saves the other reads.\n") if shared else ""
+    def text(lines, cut):
+        body = "\n".join(lines) if lines else "(empty: nothing is saved yet)"
+        if cut:
+            body += f"\n\n(the index goes on: read {mem / 'MEMORY.md'} for the rest)"
+        return head + MEMORY_RULES.format(dir=mem, shared=both, index=body)
+    lines, cap = index.splitlines(), int(rt.get("persona_max_bytes") or 0)
+    out = text(lines, False)
+    while cap and lines and len(out.encode("utf-8")) > cap:      # the CLI cuts a longer rules file itself, blindly
+        lines.pop()
+        out = text(lines, True)
+    return out
+
+
+def write_project_memory(plan, cwd: Path, runtimes):
+    """Hand this folder's memory to a CLI that has none of its own, afresh on
+    every run. A file of that name that cell did not write is left alone."""
+    rt = plan["rt"]
+    target = project_memory_file(cwd, rt, plan["name"])
+    if target is None:
+        return
+    if (target.exists() or target.is_symlink()) and not cell_wrote(target):
+        warn(f"{target} exists and was not written by cell, so {rt['binary']} does not get this folder's memory. "
+             f"Move that file away and run again.")
+        return
+    mem, shared = folder_memory_dir(cwd, plan["env_dir"], runtimes)
+    text = memory_rules(rt, plan["name"], mem, shared)
+    if not target.is_file() or target.read_text(encoding="utf-8") != text:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
@@ -1299,6 +1415,7 @@ def write_instance(plan, cfg, cwd: Path):
         refresh_arm_skill(env_dir)
     git_exclude_persona(cwd, plan["rt"])
     write_persona(plan)
+    write_project_memory(plan, cwd, get_runtimes(cfg))
     write_cli_plugin(plan, cfg)
 
     if plan["rt"].get("config") == "claude":
@@ -1319,18 +1436,22 @@ def write_instance(plan, cfg, cwd: Path):
 
 
 def git_exclude_persona(cwd: Path, rt: dict):
-    """A persona copied into the project is personal: keep it out of git, in
-    any subfolder, before it is written."""
-    if rt.get("persona_in") != "project" or not rt.get("persona_file"):
+    """A persona or a memory index copied into the project is personal: keep
+    it out of git before it is written. In this repo for any subfolder, and
+    in the user's own ignore file, so that a repo made here later (or a
+    commit-every-turn hook in it) never picks the copy up."""
+    files = [rt.get("persona_file") if rt.get("persona_in") == "project" else None, rt.get("memory_file")]
+    patterns = sorted({str(f).replace("{name}", "*").lstrip("/") for f in files if f})
+    if not patterns or not which("git"):
         return
     repo = git_repo(cwd)
-    if not repo:
-        return
     try:
-        _append_line(repo[1], "**/" + str(rt["persona_file"]).replace("{name}", "*").lstrip("/"),
-                     "# cell: persona copies (personal instructions)")
+        for pat in patterns:
+            _append_line(global_git_ignore(), pat, "# cell: persona and memory copies (personal), never committed")
+            if repo:
+                _append_line(repo[1], "**/" + pat, "# cell: persona copies (personal instructions)")
     except OSError as e:
-        warn(f"could not update .git/info/exclude: {e}")
+        warn(f"could not keep cell's copies out of git: {e}")
 
 
 # Claude Code plugins every claude env should have ([plugins] claude = [...]).
@@ -2061,6 +2182,10 @@ def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
         print(f"env dir      {env_dir}  ({'' if env_dir.exists() else 'will be created; '}cell's marker only)")
         print(f"home         {rt.get('home') or 'its own default'}  (shared by every project: {rt['binary']} "
               f"cannot be given a private one)")
+        if project_memory_file(env_dir.parent, rt, plan["name"]):
+            mem, shared = folder_memory_dir(env_dir.parent, env_dir, get_runtimes(cfg or {}))
+            print(f"memory       {_tilde(mem)}  (this folder only"
+                  + (f"; shared with claude blueprint '{shared}')" if shared else ")"))
         if cli_plugin_dir(rt):
             on = [k for k in bridged_hooks(rt, cfg or {}) if plan["hooks"].get(k, True)]
             print(f"plugin       {_tilde(cli_plugin_dir(rt))}  skills: {', '.join(plugin_skills()) or 'none'}"
@@ -3367,12 +3492,13 @@ def cmd_clean(args, cfg):
         print("nothing to clean: no env dirs in this folder")
         return
     runtimes = get_runtimes(cfg)
-    copies = [f for f in (project_persona_file(cwd, runtimes.get(i["runtime"]) or {}, i["name"]) for i in instances)
-              if f is not None and cell_wrote(f)]
+    copies = [(f, what) for i in instances for find, what in ((project_persona_file, "persona copy"),
+                                                               (project_memory_file, "memory rules"))
+              for f in [find(cwd, runtimes.get(i["runtime"]) or {}, i["name"])] if f is not None and cell_wrote(f)]
     for inst in instances:
-        print(f"  {inst['path']}")
-    for f in copies:
-        print(f"  {f}  (persona copy)")
+        print(f"  {inst['path']}" + ("  (holds this folder's memory)" if (inst["path"] / "memory" / "MEMORY.md").is_file() else ""))
+    for f, what in copies:
+        print(f"  {f}  ({what})")
     kept = sorted({rt.get("home") for rt in (runtimes.get(i["runtime"]) or {} for i in instances)
                    if shared_home(rt) and rt.get("home")})
     if kept:
@@ -3382,7 +3508,7 @@ def cmd_clean(args, cfg):
         return 1
     for inst in instances:
         shutil.rmtree(inst["path"])
-    for f in copies:
+    for f, _ in copies:
         remove_project_persona(f, cwd)
     print("cleaned")
 

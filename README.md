@@ -298,8 +298,9 @@ cell edit agy --permissions plan         # plan, accept-edits, auto, or bypass (
 
 What differs from an isolated runtime:
 
-- The env dir (`.antigravity-env-agy/`) holds only cell's marker file. Login,
-  settings and conversations stay in `~/.gemini`; `cell clean` never touches it.
+- The env dir (`.antigravity-env-agy/`) holds cell's marker file, and the
+  folder's memory when no claude env is there. Login, settings and
+  conversations stay in `~/.gemini`; `cell clean` never touches it.
 - A persona is copied to `.agents/rules/cell-agy.md` in the project (agy reads
   its rules from there), refreshed on every run and kept out of git. A file of
   that name that cell did not write is left alone.
@@ -316,6 +317,13 @@ What differs from an isolated runtime:
 - `cell agy -r ID` opens a conversation from any folder, and it then counts as
   that folder's latest. `cell agy -r` without an ID is refused with the
   commands that work: agy resumes by ID only and has no picker flag.
+- Memory is per folder. agy keeps none, so on every `cell agy` cell writes
+  `.agents/rules/cell-agy-memory.md` (kept out of git): how to use this
+  folder's memory, and its index (`MEMORY.md`) as it is now. Where a claude
+  env exists in the folder, that is Claude Code's memory for the folder, so
+  both agents read and write the same notes. A folder without one gets
+  `.antigravity-env-agy/memory/`. No folder is told of another folder's
+  memory. `cell show agy` prints where it is.
 - Skills and hooks reach agy through one plugin of cell's own,
   `~/.gemini/config/plugins/cell`, refreshed on every `cell agy`. It carries
   the skills every claude env gets (`/recall`, `/arm`, `/voice`: whatever is in

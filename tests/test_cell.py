@@ -1042,8 +1042,12 @@ class SharedHomeRuntimeTests(FakeHome):
         self.persona.write_text("# Persona\n\nBe very brief.\n")     # the source changed: next run refreshes the copy
         self.run_instance()
         self.assertIn("Be very brief.", copy.read_text())
-        self.cfg["blueprints"]["agy"]["persona"] = ""                 # persona removed: the copy and its folders go
+        self.cfg["blueprints"]["agy"]["persona"] = ""                 # persona removed: its copy goes
         self.run_instance()
+        self.assertEqual([f.name for f in (self.proj / ".agents" / "rules").iterdir()], ["cell-agy-memory.md"],
+                         "only the folder memory rules are left")
+        with contextlib.redirect_stdout(io.StringIO()):               # and with them gone, the folders made for them
+            cell.cmd_clean(Namespace(global_runtime=None, name="agy", yes=True), self.cfg)
         self.assertFalse((self.proj / ".agents").exists())
 
     def test_a_rules_file_of_the_users_own_is_never_touched(self):
@@ -1219,6 +1223,72 @@ class SharedHomeRuntimeTests(FakeHome):
                                     extra=None), self.cfg)
         self.assertIn("--continue", out.getvalue())
         self.assertIn("-c continues the one from", out.getvalue())
+
+    def run_in(self, folder, name="agy"):
+        folder.mkdir(parents=True, exist_ok=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cell.write_instance(cell.build_plan(self.cfg, name, folder), self.cfg, folder)
+        return folder / ".agents" / "rules" / f"cell-{name}-memory.md", err.getvalue()
+
+    def test_a_folder_has_one_memory_and_agy_is_told_of_it_on_every_run(self):
+        subprocess.run(["git", "init", "-q", str(self.proj)], check=True)
+        self.add()
+        rules, _ = self.run_in(self.proj)
+        mem = self.proj / ".antigravity-env-agy" / "memory"
+        text = rules.read_text()
+        self.assertTrue(text.startswith("---\ntrigger: always_on\n---\n" + cell.MEMORY_MARK), text[:80])
+        self.assertIn(f"`{mem}`", text, "no claude env here: the memory lives in the agy env dir")
+        self.assertIn("(empty: nothing is saved yet)", text)
+        self.assertNotIn("shared with Claude Code", text)
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("- [Deploys](deploys.md) — only on fridays\n")
+        self.assertIn("- [Deploys](deploys.md) — only on fridays", self.run_in(self.proj)[0].read_text(), "refreshed on every run")
+        other, _ = self.run_in(self.home / "work" / "other")
+        self.assertNotIn("fridays", other.read_text(), "another folder never sees this folder's memory")
+        self.assertIn(str(self.home / "work" / "other" / ".antigravity-env-agy" / "memory"), other.read_text())
+        r = subprocess.run(["git", "-C", str(self.proj), "status", "--short", "--untracked-files=all"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.stdout, "", "the memory rules hold personal notes: git never sees them")
+        self.assertIn(".agents/rules/cell-*-memory.md", cell.global_git_ignore().read_text().splitlines(),
+                      "nor does a repo that is made in a folder later")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_show(Namespace(name="agy", api_key=None, resume=None, prompt=None, cont=False, model=None,
+                                    extra=None), self.cfg)
+            cell.cmd_clean(Namespace(global_runtime=None, name="agy", yes=True), self.cfg)
+        self.assertIn(os.path.join(".antigravity-env-agy", "memory") + "  (this folder only)", out.getvalue())
+        self.assertIn("(holds this folder's memory)", out.getvalue(), "clean says what goes with the env dir")
+        self.assertIn("cell-agy-memory.md  (memory rules)", out.getvalue())
+        self.assertFalse(rules.exists())
+
+    def test_where_claude_runs_too_both_agents_share_the_folders_memory(self):
+        proj, claude_env = self.project()                     # the same folder: self.proj
+        mem = claude_env / "projects" / cell._claude_slug(proj) / "memory"
+        self.add()
+        text = self.run_in(proj)[0].read_text()
+        self.assertIn(f"`{mem}`", text, "claude's memory for this folder, also before its first note")
+        self.assertIn("shared with Claude Code in this folder (blueprint 'max')", text)
+        self.assertIn("(empty: nothing is saved yet)", text)
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("- [Server](server.md) — the bot runs on the small one\n")
+        self.assertIn("- [Server](server.md) — the bot runs on the small one", self.run_in(proj)[0].read_text())
+        self.assertFalse((proj / ".antigravity-env-agy" / "memory").exists(), "no second memory next to it")
+        (mem / "MEMORY.md").write_text("".join(f"- [Note {i}](n{i}.md) — {'word ' * 30}\n" for i in range(400)))
+        text = self.run_in(proj)[0].read_text()               # longer than agy reads: cut at a line, and it says so
+        self.assertLessEqual(len(text.encode()), 24000)
+        self.assertIn("- [Note 0](n0.md)", text)
+        self.assertNotIn("- [Note 399](n399.md)", text)
+        self.assertIn(f"(the index goes on: read {mem / 'MEMORY.md'} for the rest)", text)
+
+    def test_a_memory_rules_file_of_the_users_own_is_never_touched(self):
+        mine = self.proj / ".agents" / "rules" / "cell-agy-memory.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("my own notes\n")
+        self.add()
+        _, said = self.run_in(self.proj)
+        self.assertIn("was not written by cell", said)
+        self.assertEqual(mine.read_text(), "my own notes\n")
 
     def seed_skill(self, name, text="---\nname: recall\ndescription: look things up\n---\n\nUse cell sessions --find.\n"):
         d = self.cfgdir / "seed" / "claude" / "skills" / name
