@@ -2576,3 +2576,30 @@ class UiTests(FakeHome):
             cell.ui_update_check(fetch=offline)
         with self.assertRaises(cell.CellError):
             cell.cmd_ui(Namespace(port=0, no_open=True), self.cfg)
+
+    def test_cmd_ui_opens_http_url_directly_for_sandboxed_browsers(self):
+        opened = []
+        old_open, old_server = cell.open_target, cell.ui_server
+        old_disp = os.environ.get("DISPLAY")
+        os.environ["DISPLAY"] = ":0"
+
+        class FakeServer:
+            def serve_forever(self, **_):
+                raise KeyboardInterrupt
+            def server_close(self):
+                pass
+
+        state = cell.UiState(4420, self.proj)
+        cell.ui_server = lambda port, cwd: (FakeServer(), state)
+        cell.open_target = lambda target: (opened.append(target) or True)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cell.cmd_ui(Namespace(port=4420, no_open=False), self.cfg)
+        finally:
+            cell.open_target, cell.ui_server = old_open, old_server
+            if old_disp is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = old_disp
+        self.assertEqual(opened, [state.url()])
+        self.assertTrue(opened[0].startswith("http://127.0.0.1:4420/?k="))

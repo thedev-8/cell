@@ -11279,7 +11279,6 @@ def cmd_ui(args, cfg):
     if not 1 <= port <= 65535:
         raise CellError("--port takes 1 to 65535 (default 4420)")
     httpd, state = ui_server(port, Path.cwd())
-    opener = None
     desktop = platform_name() != "linux" or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     print(f"{APP} dashboard for {_tilde(state.cwd)}\n  {state.url()}\n"
           "  the link is the key: it works on this machine only, until you stop this command (Ctrl-C)")
@@ -11289,17 +11288,10 @@ def cmd_ui(args, cfg):
         print("  no desktop here to open a browser in. From your own computer:\n"
               f"    ssh -L {state.port}:127.0.0.1:{state.port} THIS-MACHINE     then open the link there")
     else:
-        try:                                      # the browser gets a private file that leads to the link, so the
-            d = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / APP     # key is in no command line
-            d.mkdir(parents=True, exist_ok=True)
-            with contextlib.suppress(OSError):
-                os.chmod(d, 0o700)
-            opener = d / f"ui-open-{state.port}.html"
-            arm_write(opener, ('<!doctype html><meta charset="utf-8"><title>cell</title>'
-                               f'<meta http-equiv="refresh" content="0;url={state.url()}">').encode())
-            if not open_target(str(opener)):
-                print("  could not start a browser: open the link yourself")
-        except OSError:
+        # Open the http://127.0.0.1 URL directly: sandboxed browsers (Snap/Flatpak Firefox)
+        # deny file:// access under ~/.cache, and the server immediately exchanges ?k= for
+        # an HttpOnly cookie with a 303 redirect to /.
+        if not open_target(state.url()):
             print("  could not start a browser: open the link yourself")
     sys.stdout.flush()                            # (a pipe or a log file would hold the link back)
     try:
@@ -11308,9 +11300,6 @@ def cmd_ui(args, cfg):
         print("\ndashboard stopped")
     finally:
         httpd.server_close()
-        if opener:
-            with contextlib.suppress(OSError):
-                opener.unlink()
     return 0
 
 
