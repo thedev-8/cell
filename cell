@@ -5570,8 +5570,9 @@ def _usage_done(b: dict, **extra) -> dict:
     return out
 
 
-def usage_report(cfg, days: int = 7, envs=None, now=None) -> dict:
-    """Token use of the last `days` days in every claude env: totals, by blueprint, by model, by day."""
+def usage_report(cfg, days: int = 7, envs=None, now=None, memo=None) -> dict:
+    """Token use of the last `days` days in every claude env: totals, by blueprint, by model, by day.
+    memo = a dict the caller keeps between reports: a log that did not change is not read again."""
     now = time.time() if now is None else now
     since = now - days * 86400
     envs = all_claude_envs(cfg) if envs is None else envs
@@ -5580,14 +5581,27 @@ def usage_report(cfg, days: int = 7, envs=None, now=None) -> dict:
         root = inst["path"] / "projects"
         for f in sorted(root.rglob("*.jsonl")) if root.is_dir() else []:
             try:
-                if f.stat().st_mtime < since:
-                    continue                      # last written before the window: nothing of it is inside
+                st = f.stat()
             except OSError:
                 continue
+            if st.st_mtime < since:
+                continue                          # last written before the window: nothing of it is inside
             logs += 1
             rel = f.relative_to(root).parts       # <folder>/<session>.jsonl, or deeper: a sub-agent of that session
             session = f"{inst['path']}:{Path(rel[1]).stem}" if len(rel) > 1 else str(f)
-            usage_read_log(f, records, (inst["name"], session))
+            if memo is None:
+                usage_read_log(f, records, (inst["name"], session))
+                continue
+            stamp, kept = (st.st_size, st.st_mtime), memo.get(str(f))
+            if not kept or kept[0] != stamp:
+                kept = memo[str(f)] = (stamp, {})
+                usage_read_log(f, kept[1], (inst["name"], session))
+            for key, rec in kept[1].items():      # the same rule as inside one log: an answer once, its final numbers
+                old = records.get(key)
+                if old is None:
+                    records[key] = list(rec)
+                elif sum(rec[2]) > sum(old[2]):
+                    old[2], old[3] = rec[2], rec[3]
     total, by_bp, by_model, by_day = _usage_bucket(), {}, {}, {}
     for ts, model, tokens, usage, (bp, session) in records.values():
         if not since <= ts <= now + 300 or not sum(tokens):
@@ -10899,6 +10913,9 @@ def _learn_list(cfg, state):
 #     cannot read or change anything)
 #   * a change (POST) also needs this page's Origin, JSON, and a token that
 #     only the served page knows
+# Requests are answered side by side: a slow one (quota, a log scan, doctor)
+# never holds up another page. Only changes take turns, because they rewrite
+# the config. Each slow answer is worked out by one request and shared.
 #   * API keys never leave the config: the page gets masked values only, and
 #     has no field that takes or shows a provider key
 #
@@ -10924,7 +10941,9 @@ def _learn_list(cfg, state):
 
 UI_PORT = 4420
 UI_MAX_BODY = 64 * 1024
-UI_CACHE_SECONDS = 60
+UI_CACHE_SECONDS = 60                    # env list, CLI conversations
+UI_USAGE_SECONDS = 300                   # a log scan ("Read the logs again" does not wait for it)
+UI_QUOTA_SECONDS = 120
 
 
 def logo_svg(frames=None, size: int = 6, cls: str = "eye") -> str:
@@ -10948,11 +10967,63 @@ def logo_svg(frames=None, size: int = 6, cls: str = "eye") -> str:
             f'shape-rendering="crispEdges" aria-hidden="true" focusable="false" data-f="0">{"".join(groups)}</svg>')
 
 
+class ThreadStream:
+    """Stands in for sys.stdout or sys.stderr while a dashboard runs. What a request's thread prints
+    inside _captured() goes to that request's own buffer, everything else to the real stream: requests
+    answered at the same time never catch each other's output."""
+
+    def __init__(self, real):
+        self.real, self.local = real, threading.local()
+
+    def _now(self):
+        return getattr(self.local, "buf", None) or self.real
+
+    def write(self, text):
+        return self._now().write(text)
+
+    def flush(self):
+        return self._now().flush()
+
+    def isatty(self):
+        return getattr(self.local, "buf", None) is None and self.real.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+_STREAMS = {"users": 0, "real": None, "lock": threading.Lock(), "redirect": threading.Lock()}
+
+
+def thread_streams(on: bool):
+    """Put the per-thread streams in place (a dashboard starts) or take them away (it stops)."""
+    with _STREAMS["lock"]:
+        if on:
+            if not _STREAMS["users"]:
+                _STREAMS["real"] = (sys.stdout, sys.stderr)
+                sys.stdout, sys.stderr = ThreadStream(sys.stdout), ThreadStream(sys.stderr)
+            _STREAMS["users"] += 1
+        elif _STREAMS["users"]:
+            _STREAMS["users"] -= 1
+            if not _STREAMS["users"]:
+                if isinstance(sys.stdout, ThreadStream):
+                    sys.stdout = _STREAMS["real"][0]
+                if isinstance(sys.stderr, ThreadStream):
+                    sys.stderr = _STREAMS["real"][1]
+
+
 def _captured(fn, *args) -> tuple:
     """(what fn returned, everything it printed): for the commands whose output the page shows."""
     import io
     out = io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+    so, se = sys.stdout, sys.stderr
+    if isinstance(so, ThreadStream) and isinstance(se, ThreadStream):
+        so.local.buf = se.local.buf = out
+        try:
+            code = fn(*args)
+        finally:
+            so.local.buf = se.local.buf = None
+        return code, out.getvalue()
+    with _STREAMS["redirect"], contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):   # no dashboard running
         code = fn(*args)
     return code, out.getvalue()
 
@@ -11161,9 +11232,44 @@ def ui_mcp_action(cfg, data: dict) -> dict:
     return {"message": said + ". Each agent gets the list on its next cell run; 'Sync now' updates every env dir at once."}
 
 
-def ui_sessions(cfg, query: str, limit: int) -> dict:
-    """Recent sessions of every project, or the ones that mention the words (the same index
-    `cell sessions --find` uses; titles and snippets with key-looking text blanked)."""
+def ui_cli_sessions(cfg) -> list:
+    """Conversations of the CLIs that keep their own list (antigravity), newest first:
+    [{runtime, blueprint, binary, resume, id, mtime, title, folders}]."""
+    out = []
+    for name, rt in sorted(get_runtimes(cfg).items()):
+        rows = cli_sessions(rt) if rt.get("sessions_args") else None
+        if not rows:
+            continue
+        folders = cli_session_folders(rt) or {}
+        owners = sorted(b for b, bp in cfg["blueprints"].items() if bp.get("runtime") == name)
+        for r in rows:
+            out.append({"runtime": name, "blueprint": owners[0] if owners else "", "binary": rt.get("binary", ""),
+                        "resume": str(rt.get("resume_flag") or ""), "id": r["id"], "mtime": r["mtime"],
+                        "title": r.get("title") or "", "folders": [f for f in folders.get(r["id"]) or [] if isinstance(f, str)]})
+    return out
+
+
+def _cli_session_row(c: dict) -> dict:
+    """One CLI conversation as the dashboard lists it, with the command that opens it."""
+    folder = c["folders"][0] if c["folders"] else ""
+    there = bool(folder) and Path(folder).is_dir()
+    if c["blueprint"]:                            # the short id is enough where cell has an env dir to look it up in
+        short = there and instance_dir(Path(folder), c["runtime"], c["blueprint"]).is_dir()
+        opens = f"{run_hint(c['blueprint'])} -r {short_id(c['id']) if short else c['id']}"
+    else:
+        opens = shlex.join([c["binary"], *([c["resume"]] if c["resume"] else []), c["id"]])
+    return {"id": short_id(c["id"]), "blueprint": c["blueprint"] or c["binary"], "runtime": c["runtime"],
+            "project": _tilde(folder) if folder else "", "ts": c["mtime"],
+            "when": datetime.datetime.fromtimestamp(c["mtime"]).strftime("%Y-%m-%d %H:%M"),
+            "title": search_redact(" ".join(c["title"].split()) or "(no title)")[:200], "snippet": "", "hits": 0,
+            "exists": there or not folder, "known": bool(c["blueprint"]),
+            "open": (f"cd {_cd_arg(folder)} && " if there else "") + opens, "read": ""}
+
+
+def ui_sessions(cfg, query: str, limit: int, cli=None) -> dict:
+    """Recent sessions of every project, or the ones that mention the words. Claude sessions come
+    from the index `cell sessions --find` uses (titles and snippets with key-looking text blanked);
+    cli = conversations of the CLIs that keep their own list, matched by title, folder and id."""
     limit = max(1, min(int(limit or 50), 500))
     db = search_update(cfg, quiet=True)
     try:
@@ -11185,22 +11291,118 @@ def ui_sessions(cfg, query: str, limit: int) -> dict:
                 rows.append((sid, bp, project, title, first, last_ts, "", 0))
     finally:
         db.close()
-    return {"query": query.strip(), "total": total, "loose": loose, "limit": limit, "sessions": [
-        {"id": short_id(sid), "blueprint": bp, "project": _tilde(project), "when": _local_time(last_ts),
+    runtimes = get_runtimes(cfg)
+    sessions = [
+        {"id": short_id(sid), "blueprint": bp, "runtime": (cfg["blueprints"].get(bp) or {}).get("runtime") or
+            next((n for n, rt in sorted(runtimes.items()) if rt.get("config") == "claude"), "claude"),
+         "project": _tilde(project), "ts": _usage_time(last_ts), "when": _local_time(last_ts),
          "title": search_redact(_session_label(title, first))[:200], "snippet": search_redact(snip)[:400], "hits": hits,
          "exists": Path(project).is_dir(), "known": bp in cfg["blueprints"],
          "open": f"cd {_cd_arg(project)} && {run_hint(bp)} -r {short_id(sid)}", "read": f"cell sessions --read {short_id(sid)}"}
-        for sid, bp, project, title, first, last_ts, snip, hits in rows]}
+        for sid, bp, project, title, first, last_ts, snip, hits in rows]
+    cli = [_cli_session_row(c) for c in cli or []]
+    if query.strip():                             # by words: what claude sessions say first, then conversations named so
+        words = [w.lower() for w in _fts_terms(query)]
+        named = [c for c in cli if all(w in f"{c['title']} {c['project']} {c['id']}".lower() for w in words)]
+        sessions += sorted(named, key=lambda c: -c["ts"])
+    else:
+        sessions = sorted(sessions + cli, key=lambda x: -x["ts"])
+    return {"query": query.strip(), "total": total + len(cli), "loose": loose, "limit": limit, "sessions": sessions[:limit]}
+
+
+def ui_arm_desktop(ac: dict) -> dict:
+    """Can the arm reach a desktop right now? (It opens the display, reads its size, and lets go.)"""
+    try:
+        ax = arm_backend(ac["display"])
+    except CellError as e:
+        lines = str(e).splitlines() or ["not reachable"]
+        return {"ok": False, "text": lines[0], "more": [ln.strip() for ln in lines[1:] if ln.strip()]}
+    try:
+        sw, sh = ax.size()
+        return {"ok": True, "text": f"display {ax.name}, screen {sw}x{sh}", "more": []}
+    finally:
+        ax.close()
+
+
+def ui_arm(cfg, desktop=None) -> dict:
+    """The desktop arm for the dashboard: its switch, whether it can work here, what it did lately."""
+    ac = arm_cfg(cfg)
+    entries = []
+    log = arm_dir() / "log.jsonl"
+    for ln in (log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else [])[-20:]:
+        with contextlib.suppress(ValueError):     # a line cut short by a crash is skipped
+            e = json.loads(ln)
+            if isinstance(e, dict):
+                detail = ", ".join(f"{k} {v}" for k, v in e.items()
+                                   if k not in ("t", "do", "picture") and v not in (None, False, ""))
+                entries.append({"when": str(e.get("t", "")), "action": str(e.get("do", "?")), "detail": search_redact(detail)[:300]})
+    return {"enabled": bool(ac["enabled"]), "set_up": bool(cfg.get("arm")),
+            "desktop": desktop if desktop is not None else ui_arm_desktop(ac),
+            "ocr": {"ok": bool(which("tesseract")), "text": arm_text_status()},
+            "skill": (seed_dir("claude") / "skills" / "arm" / "SKILL.md").is_file(), "log": entries[::-1]}
+
+
+def ui_arm_action(cfg, data: dict) -> dict:
+    action = _field(data, "action")
+    if action not in ("on", "off"):
+        raise CellError("action must be on or off")
+    ac = arm_cfg(cfg)
+    cfg["arm"] = {**{k: ac[k] for k in ARM_DEFAULTS}, "enabled": action == "on"}
+    save_config(cfg)
+    return {"message": "arm on: agents can see and control the desktop again" if action == "on"
+            else "arm off: agents can no longer see or control the desktop"}
+
+
+def ui_vault() -> dict:
+    """The key vault as a list: names, variables and notes. Of a key itself only its masked form."""
+    vault = load_vault()
+    return {"path": _tilde(vault_path()), "keys": [
+        {"name": n, "env": str(e.get("env", "")), "masked": mask(e.get("value")), "note": str(e.get("note", ""))[:300],
+         "added": str(e.get("added", "")), "use": f"cell vault use {n}"} for n, e in sorted(vault.items())]}
+
+
+def ui_learn(cfg) -> dict:
+    """Learned rules for the dashboard, numbered as `cell learn` numbers them."""
+    state = learn_state()
+    rules = [{"n": i, "text": search_redact(str(r["text"])), "scope": "global" if _is_global(r) else "project",
+              "where": "" if _is_global(r) else _tilde(r.get("root", "")), "date": str(r.get("date", "")),
+              "evidence": search_redact(str(r.get("evidence") or ""))[:200]}
+             for i, r in enumerate(state["rules"], 1)]
+    return {"on": learning_on(cfg), "rules": rules, "targets": [_tilde(f) for f in learn_targets(cfg)],
+            "waiting": len(state.get("chats") or {}), "max_global": LEARN_MAX_RULES, "max_project": LEARN_MAX_PROJECT}
+
+
+def ui_learn_action(cfg, data: dict) -> dict:
+    """on / off / add a rule / remove a rule, through `cell learn` itself (its checks, lock and history)."""
+    action = _field(data, "action")
+    if action not in ("on", "off", "add", "remove"):
+        raise CellError("action must be on, off, add or remove")
+    target = ""
+    if action == "add":
+        target = _field(data, "text", 400)
+    elif action == "remove":
+        number, text = data.get("n"), _field(data, "text", 2000)
+        rules = learn_state()["rules"]
+        if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(rules):
+            raise CellError("no such rule: the list changed, reload the page")
+        if search_redact(str(rules[number - 1]["text"])) != text:      # numbers shift when a rule is learned meanwhile
+            raise CellError("the list of rules changed since this page was loaded: reload it and try again")
+        target = str(number)
+    ns = argparse.Namespace(action=action, target=target or None, more=[], yes=False, env_dir=None, project=None, session=None)
+    _, said = _captured(cmd_learn, ns, cfg)
+    return {"message": (said.strip().splitlines() or [f"learn {action}: done"])[0]}
 
 
 class UiState:
-    """What one running dashboard knows: its secrets, its folder, a lock (one request works at a time)."""
+    """What one running dashboard knows: its secrets, its folder, and what it worked out lately."""
 
     def __init__(self, port: int, cwd: Path):
         import secrets
         self.cwd = cwd
         self.key, self.session, self.token = (secrets.token_urlsafe(32) for _ in range(3))
-        self.lock, self.cache = threading.Lock(), {}
+        self.lock = threading.Lock()              # changes take turns: each one rewrites the config
+        self.guard = threading.Lock()             # (the three tables below)
+        self.cache, self.locks, self.usage_memo = {}, {}, {}
         self.listen(port)
 
     def listen(self, port: int):
@@ -11208,20 +11410,73 @@ class UiState:
         self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         self.origins = {f"http://{h}" for h in self.hosts}
 
-    def cached(self, key, make, fresh: bool = False):
-        hit = self.cache.get(key)
-        if hit and not fresh and time.time() - hit[0] < UI_CACHE_SECONDS:
-            return hit[1]
-        value = make()
-        self.cache[key] = (time.time(), value)
-        return value
+    def turn(self, name):
+        """The lock for one kind of slow work: whoever asks for the same thing waits for it, nobody else does."""
+        with self.guard:
+            return self.locks.setdefault(name, threading.Lock())
+
+    def cached(self, key, make, fresh: bool = False, ttl: float = UI_CACHE_SECONDS, turn=None):
+        """make()'s answer, worked out once and kept for ttl seconds. fresh = not older than this very request."""
+        asked = time.time()
+
+        def kept():
+            with self.guard:
+                got = self.cache.get(key)
+            return got if got and time.time() - got[0] < ttl and (not fresh or got[0] >= asked) else None
+        got = kept()
+        if got:
+            return got[1]
+        with self.turn(turn or key):
+            got = kept()                          # someone else worked it out while this request waited
+            if got:
+                return got[1]
+            value = make()
+            with self.guard:
+                self.cache[key] = (time.time(), value)
+            return value
+
+    def forget(self, key):
+        with self.guard:
+            self.cache.pop(key, None)
 
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/?k={self.key}"
 
 
+def ui_usage(state: UiState, cfg, days: int, fresh: bool = False) -> dict:
+    """The usage report for the page. Logs that did not change are not read twice, whatever range is asked for."""
+    def make():
+        envs = state.cached("envs", lambda: all_claude_envs(cfg), fresh)
+        return usage_report(cfg, days, envs=envs, memo=state.usage_memo)
+    return state.cached(("usage", days), make, fresh, UI_USAGE_SECONDS, turn="usage")
+
+
+def ui_prewarm(state: UiState):
+    """Right after the start, in the background: work out what the slow pages will ask for, so
+    that opening them does not wait. Returns the thread."""
+    def work():
+        cfg = load_config()
+        jobs = (("usage", lambda: ui_usage(state, cfg, 7)),
+                ("quota", lambda: state.cached("quota", lambda: usage_quota(cfg), ttl=UI_QUOTA_SECONDS)),
+                ("conversations", lambda: state.cached("cli-sessions", lambda: ui_cli_sessions(cfg))),
+                ("the session index", lambda: ui_index(state, cfg)))
+        for name, job in jobs:
+            try:
+                job()
+            except (CellError, OSError, subprocess.SubprocessError) as e:      # the page asks again and shows why
+                print(f"cell ui: could not prepare {name}: {e}", file=sys.stderr)
+    t = threading.Thread(target=work, daemon=True, name="cell-ui-prewarm")
+    t.start()
+    return t
+
+
+def ui_index(state: UiState, cfg):
+    with state.turn("sessions"):                  # the index has one writer at a time
+        search_update(cfg, quiet=True).close()
+
+
 def ui_get(state: UiState, path: str, q: dict):
-    """One read: the JSON for a GET, None for a path that does not exist."""
+    """One read: the JSON for a GET, None for a path that does not exist. Reads run side by side."""
     cfg = load_config()
 
     def number(key, default, low, high):
@@ -11241,17 +11496,26 @@ def ui_get(state: UiState, path: str, q: dict):
     if path == "/api/mcp":
         return ui_mcp(cfg)
     if path == "/api/usage":
-        days = number("days", 7, 1, 3650)
-        return state.cached(("usage", days), lambda: usage_report(cfg, days), fresh)
+        return ui_usage(state, cfg, number("days", 7, 1, 3650), fresh)
     if path == "/api/quota":
-        return {"quota": state.cached("quota", lambda: usage_quota(cfg), fresh)}
+        return {"quota": state.cached("quota", lambda: usage_quota(cfg), fresh, UI_QUOTA_SECONDS)}
     if path == "/api/sessions":
-        return ui_sessions(cfg, q.get("q", [""])[0][:300], number("limit", 50, 1, 500))
+        limit = number("limit", 50, 1, 500)
+        cli = state.cached("cli-sessions", lambda: ui_cli_sessions(cfg), fresh)
+        with state.turn("sessions"):              # the index has one writer at a time
+            return ui_sessions(cfg, q.get("q", [""])[0][:300], limit, cli)
+    if path == "/api/arm":
+        ac = arm_cfg(cfg)                         # one probe of the display at a time, kept for a moment
+        return ui_arm(cfg, state.cached(("arm-desktop", ac["display"]), lambda: ui_arm_desktop(ac), fresh, 30))
+    if path == "/api/vault":
+        return ui_vault()
+    if path == "/api/learn":
+        return ui_learn(cfg)
     return None
 
 
 def ui_post(state: UiState, path: str, data: dict):
-    """One change: the JSON for a POST, None for a path that does not exist."""
+    """One change: the JSON for a POST, None for a path that does not exist. Changes take turns."""
     cfg = load_config()
     if path == "/api/update-check":
         return ui_update_check()
@@ -11259,6 +11523,10 @@ def ui_post(state: UiState, path: str, data: dict):
         return ui_blueprint_action(cfg, data)
     if path == "/api/mcp":
         return ui_mcp_action(cfg, data)
+    if path == "/api/arm":
+        return ui_arm_action(cfg, data)
+    if path == "/api/learn":
+        return ui_learn_action(cfg, data)
     return None
 
 
@@ -11360,12 +11628,15 @@ def ui_handler(state: UiState):
                 return self.json(400, {"error": "the request is not valid JSON"})
             if not isinstance(data, dict):
                 return self.json(400, {"error": "the request must be a JSON object"})
-            self.answer(lambda: ui_post(state, urllib.parse.urlsplit(self.path).path, data))
+            self.answer(lambda: ui_post(state, urllib.parse.urlsplit(self.path).path, data), change=True)
 
-        def answer(self, work):
+        def answer(self, work, change: bool = False):
             try:
-                with state.lock:                  # one at a time: they share the config file and stdout
-                    result = work()
+                if change:
+                    with state.lock:              # a change reads the config, edits it and writes it back
+                        result = work()
+                else:
+                    result = work()               # reads never wait for each other
             except CellError as e:
                 return self.json(400, {"error": str(e)})
             except Exception as e:                # the page must get an answer, not a dropped connection
@@ -11384,6 +11655,13 @@ def ui_server(port: int, cwd: Path):
 
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
+        closed = False
+
+        def server_close(self):
+            super().server_close()
+            if not self.closed:
+                self.closed = True
+                thread_streams(False)
 
     state = UiState(port, cwd)
     try:
@@ -11392,6 +11670,7 @@ def ui_server(port: int, cwd: Path):
         raise CellError(f"port {port} on 127.0.0.1 cannot be used ({e.strerror or e}). Is a dashboard running already? "
                         f"Pick another: cell ui --port {port + 1}")
     state.listen(httpd.server_address[1])        # (port 0: the system picked one)
+    thread_streams(True)                          # requests print into their own buffers from here on
     return httpd, state
 
 
@@ -11415,6 +11694,7 @@ def cmd_ui(args, cfg):
         if not open_target(state.url()):
             print("  could not start a browser: open the link yourself")
     sys.stdout.flush()                            # (a pipe or a log file would hold the link back)
+    ui_prewarm(state)
     try:
         httpd.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
