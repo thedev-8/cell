@@ -588,7 +588,7 @@ _LOGO_FRAMES = (
     ),
 )
 _LOGO_ROWS = _LOGO_FRAMES[0]
-_LOGO_BLINK_SEQ = ((0, 0.20), (1, 0.08), (2, 0.07), (3, 0.14), (2, 0.07), (1, 0.08), (0, 0.0))
+_LOGO_BLINK_SEQ = ((0, 0.26), (1, 0.11), (2, 0.09), (3, 0.18), (2, 0.09), (1, 0.11), (0, 0.0))
 _BANNER_SKIP_FLAGS = {"-p", "--print", "--prompt", "--version", "-v", "-V", "--help", "-h"}
 
 
