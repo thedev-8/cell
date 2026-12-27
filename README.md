@@ -220,8 +220,8 @@ cell runtime [list|add|install|remove]
 cell hooks [list|set|remove|import]
 cell templates [list|show]           personas: coding, assistant, devops + ~/.config/cell/templates/*.md
 cell voice [setup|listen|transcribe FILE…]   speak prompts, transcribe voice notes (local or API)
-cell arm [look|click|move|drag|scroll|type|key|windows|focus|close|open|wait|on|off|log|setup]
-                                     the agent's eyes and hands on the desktop (cell arm ACTION -h)
+cell arm [web|do|tree|look|click|move|drag|scroll|type|key|find|windows|focus|close|open|wait|on|off|log|setup]
+                                     the agent's eyes and hands on the desktop and browser (cell arm ACTION -h)
 cell sessions [n] [--all] [-n N]     sessions in this folder with titles; type a number to open
 cell sessions [n] --find WORDS       search what was said in the sessions of every project
 cell sessions --read ID [--find W]   print one session's conversation (only around the matches)
@@ -631,10 +631,17 @@ see what a window shows. `cell arm` gives it eyes and hands on your desktop.
 
 ```bash
 cell arm setup                        # checks the desktop, seeds the /arm skill for claude envs
+cell arm web open https://example.com # fast browser control via Chrome DevTools (127.0.0.1 only)
+cell arm web snap                     # list visible buttons/links/inputs as @1, @2, ...
+cell arm web click @1                 # click @N, text or CSS selector (~20-50 ms, zero OCR)
+cell arm web type @2 "hello" --enter  # type into input (--clear); also: goto, text, js, shot, tabs, close
+cell arm tree -w Thunar               # Linux AT-SPI2 UI tree (~30-120 ms, no screenshot/OCR)
+cell arm do -w chrome 'click --text "Search" ; type "hello" --enter ; wait --still' --look
+                                      # chain multiple actions in one process/connection
 cell arm open chrome                  # focuses Chrome if it is open, starts it otherwise
 cell arm look                         # screenshot -> prints a PNG path the agent reads
 cell arm click 412 96 --look          # click that spot of the screenshot, then a new screenshot
-cell arm click --text "Allow" -w chrome   # click the button or link that says it (--nth N if several do)
+cell arm click --text "Allow" -w chrome   # tries AT-SPI2 tree first on Linux, then fast 2-stage OCR (--ocr forces OCR)
 cell arm find "Send" -w chrome        # where those words are (X Y); no words: all text of the window
 cell arm type "hello" --enter -w chrome   # type into a window (--paste for long text)
 cell arm key ctrl+l                   # keys: ctrl+a Delete, alt+Tab, F5, Return, --times 3
@@ -643,28 +650,38 @@ cell arm windows                      # open windows; focus NAME, close NAME
 cell arm wait --still -w chrome       # until that window stops changing; --window NAME, --gone NAME, or seconds
 ```
 
-How it works, in three steps:
+How it works:
 
-1. **Look.** The screenshot is shrunk to a size every model reads without
+1. **Web fast lane (`cell arm web`).** Connects to a dedicated Chrome/Chromium
+   profile over local Chrome DevTools Protocol (`127.0.0.1:9222`, stdlib
+   WebSocket, reuses one tracked tab). Reads interactive elements (`snap`),
+   clicks (`click @N`), types (`type @N "text"`), extracts text (`text`), runs
+   JS (`js`) and captures PNGs (`shot`) in ~20–50 ms with zero OCR.
+2. **Desktop UI tree (`cell arm tree`) & batching (`cell arm do`).** On Linux,
+   `tree` reads visible buttons, inputs and labels straight from AT-SPI2
+   without taking a screenshot; `click --text` tries AT-SPI2 automatically
+   before falling back to OCR. `do` chains multiple actions in one process and
+   one X11 connection (`--steps JSON`, `;`/newline-separated, or `-` stdin).
+3. **Look.** The screenshot is shrunk to a size every model reads without
    resizing it again (a 2560x1600 screen becomes 1280x800), and the pointer
    is drawn on it as a red cross.
-2. **Point.** Every `X Y` the agent passes is a pixel position in the last
+4. **Point.** Every `X Y` the agent passes is a pixel position in the last
    screenshot it took. The arm converts it to real screen pixels, so nobody
    does scaling math. `--real` takes real pixels instead.
-3. **Check.** `--look` on an action takes a fresh screenshot right after it.
+5. **Check.** `--look` on an action takes a fresh screenshot right after it.
    Small text: `cell arm look --window NAME` (one window, sharper) or
    `--zoom X Y W H` (enlarge a box of the last screenshot).
-4. **Read.** `click --text` and `find` read the words on the screen, so the
+6. **Read.** `click --text` and `find` read the words on the screen, so the
    agent can press "Allow" without guessing pixels, and read small print as
    text. This part needs the `tesseract` program:
    `sudo apt install tesseract-ocr` (more languages: `tesseract-ocr-lit`,
-   `-deu`, …). The window is enlarged and read three ways at once; one of them
-   keeps only dark ink, which is what makes a label inside a bordered button
-   readable. Name the window with `-w NAME` (without it the active window
-   is read, unless that is the agent's own terminal; `--screen` reads every
-   window, slowly). It clicks by itself only when exactly one label says
-   exactly those words; "Allow" inside "Don't allow" is listed for `--nth N`,
-   never clicked silently. Everything else works without tesseract.
+   `-deu`, …). Searching for specific text runs a fast sparse pass first and
+   only falls back to the heavier dark-ink multi-pass scan if needed. Name the
+   window with `-w NAME` (without it the active window is read, unless that is
+   the agent's own terminal; `--screen` reads every window, slowly). It clicks
+   by itself only when exactly one label says exactly those words; "Allow"
+   inside "Don't allow" is listed for `--nth N`, never clicked silently.
+   Everything else works without tesseract.
 
 Inside Claude Code every env gets an `/arm` skill (seeded from
 `~/.config/cell/seed/claude/skills/arm/`), so you can just say "open Chrome

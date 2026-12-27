@@ -2935,3 +2935,400 @@ class UiParallelTests(UiTests):
         self.assertIn("doctorLast", page, "the doctor report is kept while other tabs are visited")
         self.assertIn("function ticket(", page, "a late answer does not overwrite a newer one")
         self.assertNotIn("innerHTML", page)
+
+
+class TestArmSpeedups(FakeHome):
+    """Offline tests for arm speedups: OCR cache/2-stage pass, 'do' batching, 'tree'/AT-SPI fast path, and 'web' CDP."""
+
+    def _patch(self, name, value):
+        old = getattr(cell, name)
+        setattr(cell, name, value)
+        self.addCleanup(setattr, cell, name, old)
+
+    def test_ocr_langs_cached_and_two_stage_ocr_skips_heavy_passes_on_exact_hit(self):
+        log_file = self.tmp / "tess.log"
+        fake_tess = self.tmp / "bin" / "tesseract"
+        fake_tess.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            f"log = pathlib.Path({str(log_file)!r})\n"
+            "with log.open('a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if '--list-langs' in sys.argv:\n"
+            "    print('List of available languages in \"/fake\":\\neng\\nlit\\nosd')\n"
+            "    sys.exit(0)\n"
+            "out = sys.argv[2] + '.tsv'\n"
+            "psm = sys.argv[sys.argv.index('--psm') + 1]\n"
+            "hit_word = os.environ.get('FAKE_TESS_WORD', 'Allow')\n"
+            "head = 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n'\n"
+            "row = f'5\\t1\\t1\\t1\\t1\\t1\\t40\\t60\\t80\\t24\\t92.0\\t{hit_word}\\n'\n"
+            "if psm == '11' and os.environ.get('FAKE_TESS_MISS11') == '1':\n"
+            "    pathlib.Path(out).write_text(head)\n"
+            "else:\n"
+            "    pathlib.Path(out).write_text(head + row)\n"
+        )
+        fake_tess.chmod(0o755)
+        ac = dict(cell.ARM_DEFAULTS)
+
+        # Language list is cached on disk: second call does not spawn tesseract --list-langs again
+        self.assertEqual(cell.arm_ocr_langs(str(fake_tess), ac), "eng+lit")
+        self.assertEqual(cell.arm_ocr_langs(str(fake_tess), ac), "eng+lit")
+        self.assertEqual(len([ln for ln in log_file.read_text().splitlines() if "--list-langs" in ln]), 1)
+
+        class TinyAx:
+            name = ":fake"
+            def size(self): return 400, 300
+            def dpi(self): return 96
+            def grab(self, x, y, w, h): return bytes([120, 120, 120, 0]) * (w * h), (2, 1, 0)
+
+        # Fast 1-pass exact hit on --psm 11
+        log_file.write_text("")
+        segs = cell.arm_read_text(TinyAx(), ac, (0, 0, 100, 60), "Allow")
+        runs = log_file.read_text().splitlines()
+        self.assertEqual(len(runs), 1, "exact hit on --psm 11 skips the other 2 passes")
+        self.assertIn("--psm 11", runs[0])
+        self.assertTrue(any(s["text"] == "Allow" for s in segs))
+
+        # Miss on --psm 11 falls back to the 2 remaining passes (--psm 6 colour + ink)
+        log_file.write_text("")
+        os.environ["FAKE_TESS_MISS11"] = "1"
+        try:
+            segs = cell.arm_read_text(TinyAx(), ac, (0, 0, 100, 60), "Allow")
+        finally:
+            os.environ.pop("FAKE_TESS_MISS11", None)
+        runs = log_file.read_text().splitlines()
+        self.assertEqual(len(runs), 3, "miss on --psm 11 runs fallback passes")
+        self.assertTrue(any(s["text"] == "Allow" for s in segs))
+
+    def test_arm_do_parses_batches_prevalidates_and_runs_with_default_window(self):
+        cell.build_parser()
+        # Quote-aware splitter keeps semicolons inside quotes intact
+        self.assertEqual(cell._arm_split_steps('focus chrome ; type "a; b" --enter\n# comment\nwait 0.1'),
+                         ['focus chrome', 'type "a; b" --enter', 'wait 0.1'])
+        with self.assertRaises(cell.CellError):
+            cell._arm_split_steps('type "unclosed')
+
+        # arm_argv keeps do and tree options separate from positional text
+        self.assertEqual(cell.arm_argv(["arm", "do", "-w", "chrome", "focus chrome ; wait 0.01", "--look"]),
+                         ["arm", "do", "--window=chrome", "--look", "--", "focus chrome ; wait 0.01"])
+        self.assertEqual(cell.arm_argv(["arm", "tree", "Save", "As", "-w", "Thunar", "--interactive"]),
+                         ["arm", "tree", "--window=Thunar", "--interactive", "--", "Save", "As"])
+        self.assertEqual(cell.arm_argv(["arm", "web", "type", "@2", "-50%", "--enter", "--port", "9333"]),
+                         ["arm", "web", "type", "--enter", "--port=9333", "--", "@2", "-50%"])
+
+        class BatchAx:
+            name = ":fake"
+            def __init__(self):
+                self.win = {"id": 0x9001, "app": "Google-chrome", "title": "App - Google Chrome",
+                            "x": 10, "y": 20, "w": 800, "h": 600, "kind": "window", "pid": 555,
+                            "minimized": False, "active": True}
+                self.actions = []
+                self.pos = (100, 100)
+            def size(self): return 1280, 800
+            def windows(self, everything=False): return [self.win]
+            def window(self, wid): return self.win if wid == self.win["id"] else None
+            def active(self): return self.win
+            def active_id(self): return self.win["id"]
+            def activate(self, w):
+                self.actions.append(("activate", w["id"]))
+                return True
+            def pointer(self): return self.pos
+            def move(self, x, y, steps=1):
+                self.pos = (x, y)
+                self.actions.append(("move", x, y))
+            def under(self, x, y): return self.win
+            def grab(self, x, y, w, h): return bytes([80, 90, 100, 0]) * (w * h), (2, 1, 0)
+            def click(self, btn, count=1): self.actions.append(("click", btn, count))
+            def release_all(self): pass
+            def type_text(self, text, delay, check=None): self.actions.append(("type", text))
+            def press(self, names): self.actions.append(("key", tuple(names)))
+
+        ax = BatchAx()
+        ac = dict(cell.ARM_DEFAULTS)
+
+        # Pre-validation rejects bad step 2 BEFORE running step 1
+        bad = Namespace(action="do", window="chrome", here=False, display=None, json=False, steps_json=None,
+                        steps=['type "hi"', 'unknownaction 123'], tail=[])
+        with self.assertRaises(cell.CellError) as e:
+            cell.arm_run(ax, bad, ac)
+        self.assertIn("step 2", str(e.exception))
+        self.assertEqual(ax.actions, [], "nothing ran because step 2 failed pre-validation")
+
+        # Forbidden nested actions are rejected
+        for bad_step in ("do 'wait 0.01'", "off", "web tabs"):
+            nested = Namespace(action="do", window=None, here=False, display=None, json=False, steps_json=None,
+                               steps=[bad_step], tail=[])
+            with self.assertRaises(cell.CellError):
+                cell.arm_run(ax, nested, ac)
+
+        # Valid multi-step run with default -w inheritance (wait 0.01 stays sleep, not --window wait!)
+        ok = Namespace(action="do", window="chrome", here=False, display=None, json=False,
+                       steps_json=json.dumps(["focus chrome", ["type", "hello", "--enter"], "wait 0.01", "key ctrl+l"]),
+                       steps=[], tail=[])
+        with cell.arm_lock():                 # also verifies arm_lock() is re-entrant
+            with cell.arm_lock():
+                res = cell.arm_run(ax, ok, ac)
+        self.assertEqual(res["count"], 4)
+        self.assertTrue(res["_mutated"])
+        self.assertEqual(ax.actions, [("type", "hello"), ("key", ("Return",)), ("key", ("Control_L", "l"))],
+                         "already-active window skips activate() completely")
+        self.assertIn("[1/4]", res["text"])
+        self.assertIn("[4/4]", res["text"])
+
+        # Runtime failure reports exact step index and stops immediately
+        fail_args = Namespace(action="do", window="chrome", here=False, display=None, json=False, steps_json=None,
+                              steps=['key ctrl+a ; focus nonexistent_window ; type "never"'], tail=[])
+        ax.actions.clear()
+        with self.assertRaises(cell.CellError) as e:
+            cell.arm_run(ax, fail_args, ac)
+        self.assertIn("step 2/3", str(e.exception))
+        self.assertEqual(ax.actions, [("key", ("Control_L", "a"))], "step 3 never executed")
+
+    def test_tree_action_and_atspi_fast_path_in_click_text(self):
+        win = {"id": 0x8001, "app": "Thunar", "title": "Files - Thunar",
+               "x": 100, "y": 100, "w": 800, "h": 600, "kind": "window", "pid": 321,
+               "minimized": False, "active": True}
+
+        class TreeAx:
+            name = ":fake"
+            def size(self): return 1280, 800
+            def windows(self, everything=False): return [win]
+            def window(self, wid): return win if wid == win["id"] else None
+            def active(self): return win
+            def active_id(self): return win["id"]
+            def activate(self, w): return True
+
+        ax = TreeAx()
+        ac = dict(cell.ARM_DEFAULTS)
+
+        # Button + inner label at same coordinates collapse to 1 unique AT-SPI spot and skip OCR entirely
+        ocr_called = []
+        self._patch("arm_read_text", lambda *a, **k: (ocr_called.append(True), [])[1])
+        self._patch("arm_atspi_elements", lambda win=None, query="", **kw: [
+            {"role": "push button", "name": "Back", "x": 150, "y": 140, "rect": [130, 128, 40, 24],
+             "interactive": True, "rank": 0, "exact": True},
+            {"role": "label", "name": "Back", "x": 152, "y": 141, "rect": [136, 132, 32, 18],
+             "interactive": False, "rank": 0, "exact": True},
+        ])
+        click_args = Namespace(action="click", window="Thunar", screen=False, nth=None, ocr=False)
+        hit, places = cell.arm_text_spot(ax, ac, "Back", click_args, win=win)
+        self.assertEqual((hit["x"], hit["y"], hit["source"], places), (150, 140, "tree", 2))
+        self.assertEqual(ocr_called, [], "AT-SPI fast path did not invoke OCR")
+
+        # --ocr flag forces OCR even when AT-SPI has an exact match
+        with self.assertRaises(cell.CellError):
+            cell.arm_text_spot(ax, ac, "Back", Namespace(**{**vars(click_args), "ocr": True}), win=win)
+        self.assertEqual(len(ocr_called), 1, "--ocr bypassed AT-SPI and called OCR")
+
+        # Ambiguous AT-SPI hits (>16 px apart) fall back cleanly to OCR
+        self._patch("arm_atspi_elements", lambda win=None, query="", **kw: [
+            {"role": "push button", "name": "Back", "x": 150, "y": 140, "rect": [130, 128, 40, 24],
+             "interactive": True, "rank": 0, "exact": True},
+            {"role": "push button", "name": "Back", "x": 450, "y": 140, "rect": [430, 128, 40, 24],
+             "interactive": True, "rank": 0, "exact": True},
+        ])
+        self.assertIsNone(cell.arm_atspi_spot(win, "Back"))
+
+        # cell arm tree formats elements cleanly
+        tree_args = Namespace(action="tree", words=["Back"], tail=[], window="Thunar", screen=False,
+                              roles=None, interactive=False, limit=50)
+        res = cell.arm_run(ax, tree_args, ac)
+        self.assertEqual(len(res["elements"]), 2)
+        self.assertIn("[push button]", res["text"])
+        self.assertIn("150,140", res["text"])
+
+        # Unavailable AT-SPI gives actionable error on 'tree'
+        self._patch("arm_atspi_elements", lambda *a, **k: None)
+        with self.assertRaises(cell.CellError) as e:
+            cell.arm_run(ax, tree_args, ac)
+        self.assertIn("AT-SPI2", str(e.exception))
+
+    def test_arm_web_cdp_protocol_and_commands_against_mock_server(self):
+        import base64 as _b64
+        import hashlib as _hashlib
+        import socket as _socket
+        import threading as _threading
+
+        # Localhost-only guard rejects remote hosts
+        with self.assertRaises(cell.CellError):
+            cell._cdp_validate_ws_url("ws://example.com:9222/devtools/page/1")
+        self.assertEqual(cell._cdp_validate_ws_url("ws://127.0.0.1:9222/devtools/page/1"),
+                         (9222, "/devtools/page/1"))
+
+        # Minimal stdlib HTTP + RFC 6455 WebSocket mock Chrome DevTools server on 127.0.0.1:0
+        recorded = []
+        state = {"url": "https://example.com/", "title": "Example", "closed": False}
+        tiny_png = cell.arm_png(bytearray([10, 20, 30] * 4), 2, 2)
+        srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(8)
+        stop = _threading.Event()
+
+        def ws_frame(opcode, payload, fin=True):
+            b1 = (0x80 if fin else 0x00) | opcode
+            n = len(payload)
+            if n < 126:
+                hdr = bytes([b1, n])
+            elif n < 65536:
+                hdr = bytes([b1, 126]) + struct.pack("!H", n)
+            else:
+                hdr = bytes([b1, 127]) + struct.pack("!Q", n)
+            return hdr + payload
+
+        def read_exact(conn, buf, n):
+            while len(buf) < n:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        def handle(conn):
+            with conn:
+                conn.settimeout(3.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                cut = buf.index(b"\r\n\r\n")
+                head = buf[:cut].decode("latin1")
+                del buf[:cut + 4]
+                req_line = head.split("\r\n")[0]
+                _, path, _ = req_line.split(" ", 2)
+                hdrs = {k.strip().lower(): v.strip() for ln in head.split("\r\n")[1:] if ":" in ln
+                        for k, v in [ln.split(":", 1)]}
+                if hdrs.get("upgrade", "").lower() == "websocket":
+                    key = hdrs["sec-websocket-key"]
+                    acc = _b64.b64encode(_hashlib.sha1((key + cell._WS_GUID).encode()).digest()).decode()
+                    conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                                 f"Connection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+                    while True:
+                        h2 = read_exact(conn, buf, 2)
+                        if not h2:
+                            return
+                        op = h2[0] & 0x0F
+                        ln = h2[1] & 0x7F
+                        if ln == 126:
+                            ln = struct.unpack("!H", read_exact(conn, buf, 2))[0]
+                        elif ln == 127:
+                            ln = struct.unpack("!Q", read_exact(conn, buf, 8))[0]
+                        mask = read_exact(conn, buf, 4) if (h2[1] & 0x80) else None
+                        raw = bytearray(read_exact(conn, buf, ln) if ln else b"")
+                        if mask:
+                            for i in range(len(raw)):
+                                raw[i] ^= mask[i & 3]
+                        if op == 0x8:
+                            return
+                        if op == 0xA:
+                            continue
+                        msg = json.loads(raw.decode("utf-8"))
+                        cid, meth, params = msg["id"], msg["method"], msg.get("params") or {}
+                        recorded.append((meth, params))
+                        # Send a Ping + an unsolicited CDP event first to verify client ignores/pongs them
+                        conn.sendall(ws_frame(0x9, b"hi"))
+                        conn.sendall(ws_frame(0x1, json.dumps({"method": "Page.frameNavigated"}).encode()))
+                        result = {}
+                        if meth == "Page.navigate":
+                            state["url"] = params["url"]
+                            state["title"] = "Navigated Page"
+                        elif meth == "Page.captureScreenshot":
+                            result = {"data": _b64.b64encode(tiny_png).decode()}
+                        elif meth == "Runtime.evaluate":
+                            expr = params.get("expression", "")
+                            if expr == "document.readyState":
+                                val = "complete"
+                            elif "location.href" in expr and "document.title" in expr and "innerText" not in expr and "querySelectorAll" not in expr:
+                                val = {"url": state["url"], "title": state["title"]}
+                            elif "dataset.cellRef" in expr and "inView" in expr and "items:" in expr:
+                                val = {"url": state["url"], "title": state["title"], "total": 2, "items": [
+                                    {"ref": "@1", "role": "button", "tag": "button", "type": "", "label": "Sign in",
+                                     "value": "", "href": "", "inView": True, "rect": [10, 20, 80, 30]},
+                                    {"ref": "@2", "role": "input", "tag": "input", "type": "text", "label": "Search",
+                                     "value": "", "href": "", "inView": True, "rect": [10, 60, 200, 30]},
+                                ]}
+                            elif "window.__cellArmTarget = el" in expr:
+                                val = {"ok": True, "tag": "input", "label": "Search", "x": 110, "y": 75,
+                                       "w": 200, "h": 30, "inView": True}
+                            elif "innerText" in expr and "total:" in expr:
+                                val = {"ok": True, "url": state["url"], "title": state["title"],
+                                       "total": 11, "text": "Hello world"}
+                            elif expr == "2 + 2":
+                                val = 4
+                            else:
+                                val = None
+                            result = {"result": {"type": "object", "value": val}}
+                        body = json.dumps({"id": cid, "result": result}).encode()
+                        # Send fragmented response frames to test continuation reassembly
+                        mid = max(1, len(body) // 2)
+                        conn.sendall(ws_frame(0x1, body[:mid], fin=False))
+                        conn.sendall(ws_frame(0x0, body[mid:], fin=True))
+                    return
+                if path.startswith("/json/list"):
+                    tabs = [] if state["closed"] else [{
+                        "id": "TAB1234567890", "type": "page", "title": state["title"], "url": state["url"],
+                        "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/TAB1234567890",
+                    }]
+                    payload = json.dumps(tabs).encode()
+                elif path.startswith("/json/close/"):
+                    state["closed"] = True
+                    payload = b"Target is closing"
+                else:
+                    payload = b"{}"
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
+
+        def serve():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                _threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+        t = _threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (stop.set(), srv.close(), t.join(timeout=1.0)))
+
+        def web(sub, *wargs, **kw):
+            ns = Namespace(action="web", web_action=sub, web_args=list(wargs), tail=[], port=port, tab=None,
+                           enter=kw.get("enter", False), clear=kw.get("clear", False), css=False, new=False,
+                           headless=False, full=False, out=kw.get("out"), limit=kw.get("limit"), timeout=5.0,
+                           display=None, json=False)
+            return cell.arm_web(ns, dict(cell.ARM_DEFAULTS))
+
+        self.assertTrue(web(None)["running"])
+        self.assertEqual(len(web("tabs")["tabs"]), 1)
+        self.assertEqual(web("goto", "example.org")["url"], "https://example.org")
+        snap = web("snap")
+        self.assertEqual(len(snap["items"]), 2)
+        self.assertIn("@1", snap["text"])
+        clicked = web("click", "@1")
+        self.assertEqual(clicked["clicked"]["x"], 110)
+        typed = web("type", "@2", "bitcoin", enter=True, clear=True)
+        self.assertEqual((typed["chars"], typed["enter"]), (7, True))
+        self.assertTrue(any(m == "Input.insertText" and p.get("text") == "bitcoin" for m, p in recorded))
+        self.assertTrue(any(m == "Input.dispatchKeyEvent" and p.get("type") == "char" for m, p in recorded))
+        self.assertEqual(web("text")["content"], "Hello world")
+        self.assertEqual(web("js", "2 + 2")["value"], 4)
+        out_png = self.tmp / "shot.png"
+        shot = web("shot", out=str(out_png))
+        self.assertEqual(Path(shot["file"]).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(web("close")["closed"], "TAB1234567890")
+
+        # arm off blocks 'cell arm web' too
+        with contextlib.redirect_stdout(io.StringIO()):
+            cell.cmd_arm(Namespace(action="off"), cell.load_config())
+        with self.assertRaises(cell.CellError) as e:
+            cell.cmd_arm(Namespace(action="web", web_action="tabs", web_args=[], tail=[], port=port, tab=None,
+                                   timeout=5.0, display=None, json=False), cell.load_config())
+        self.assertIn("off", str(e.exception))
+        with contextlib.redirect_stdout(io.StringIO()):
+            cell.cmd_arm(Namespace(action="on"), cell.load_config())
+
