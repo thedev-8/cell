@@ -3332,3 +3332,14 @@ class TestArmSpeedups(FakeHome):
         with contextlib.redirect_stdout(io.StringIO()):
             cell.cmd_arm(Namespace(action="on"), cell.load_config())
 
+        # plugin-based runtimes (e.g. antigravity) also refresh the managed /arm skill on prepare_env
+        seed = cell.write_arm_skill()
+        seed.write_text("older\n<!-- managed by cell -->\n")
+        cfg = cell.load_config()
+        cfg["blueprints"]["agy"] = {"runtime": "antigravity", "provider": "google", "auth": "login"}
+        cell.save_config(cfg)
+        plan = cell.plan_run("agy", cell.load_config(), self.tmp / "proj")
+        cell.prepare_env(plan, cell.load_config(), self.tmp / "proj")
+        self.assertEqual(seed.read_text(), cell.ARM_SKILL)
+        self.assertIn("cell arm web", (self.home / ".gemini" / "config" / "plugins" / "cell" / "skills" / "arm" / "SKILL.md").read_text())
+

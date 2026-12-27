@@ -2022,9 +2022,9 @@ def write_instance(plan, cfg, cwd: Path):
     meta = read_meta(env_dir)
     if plan["rt"].get("config") == "claude":
         ensure_recall_skill()
-        refresh_arm_skill()
     if plan["rt"].get("config") == "claude" or plan["rt"].get("plugin_dir"):
         ensure_howto_skill()
+        refresh_arm_skill()
     copied = copy_seed(plan)
     if plan["rt"].get("config") == "claude":
         refresh_arm_skill(env_dir)
