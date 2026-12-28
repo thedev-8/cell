@@ -2674,6 +2674,52 @@ class StatusLineTests(unittest.TestCase):
             cell.ensure_agy_usage_indicators(rt)
             self.assertEqual(json.loads(cfg_file.read_text())["usageIndicators"], [])
 
+    def test_format_statusline_shows_agy_ctx_5h_and_7d_remaining_and_wires_settings(self):
+        now = 1700000000
+        cached = {
+            "gemini-5h": {"remaining_fraction": 0.962, "reset_time": "2023-11-15T02:13:20Z"},
+            "gemini-weekly": {"remaining_fraction": 0.851, "reset_time": "2023-11-20T22:13:20Z"},
+            "3p-5h": {"remaining_fraction": 0.974, "reset_time": "2023-11-15T01:43:20Z"},
+            "3p-weekly": {"remaining_fraction": 0.176, "reset_time": "2023-11-17T22:13:20Z"},
+        }
+        payload = {
+            "product": "antigravity",
+            "model": {"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+            "context_window": {"used_percentage": 14.2},
+            "quota": {"gemini-weekly": {"remaining_fraction": 0.84, "reset_in_seconds": 5 * 86400}},
+            "terminal_width": 120,
+        }
+        line = cell.format_statusline(payload, color=False, now=now, cached_quota=cached)
+        self.assertEqual(line, "Gemini Neon (XHigh) · ctx 14% · 5h 96% (4h) · 7d 84% (5d)")
+
+        # Narrow terminal drops reset countdowns & shortens model name
+        narrow = cell.format_statusline({**payload, "terminal_width": 72}, color=False, now=now, cached_quota=cached)
+        self.assertEqual(narrow, "Neon · ctx 14% · 5h 96% · 7d 84%")
+
+        # Claude model on Antigravity picks 3p-5h and 3p-weekly, highlighting low weekly in amber
+        cl_payload = {**payload, "model": {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}, "quota": {}}
+        cl_line = cell.format_statusline(cl_payload, color=True, now=now, cached_quota=cached)
+        self.assertIn("5h 97%", cl_line)
+        self.assertIn("\x1b[38;2;255;218;54m7d 18%\x1b[0m", cl_line)
+
+        # ensure_agy_statusline sets statusLine once, drops duplicate 'context', and respects user overrides
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = {"binary": "agy", "home": tmp}
+            cfg_file = Path(tmp) / "antigravity-cli" / "settings.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"usageIndicators": ["context", "quota", "reset"]}) + "\n")
+            cell.ensure_agy_statusline(rt)
+            d = json.loads(cfg_file.read_text())
+            self.assertEqual(d["statusLine"]["type"], "command")
+            self.assertIn("statusline", d["statusLine"]["command"])
+            self.assertEqual(d["usageIndicators"], ["quota", "reset"])
+
+            # Custom user statusLine is left untouched
+            d["statusLine"] = {"type": "command", "command": "/my/bar.sh"}
+            cfg_file.write_text(json.dumps(d) + "\n")
+            cell.ensure_agy_statusline(rt)
+            self.assertEqual(json.loads(cfg_file.read_text())["statusLine"]["command"], "/my/bar.sh")
+
 
 class UiParallelTests(UiTests):
     """2.13: requests are answered side by side, slow work is shared, and the page has agy and the tools."""

@@ -1763,6 +1763,7 @@ def write_cli_plugin(plan, cfg):
     except OSError as e:
         warn(f"could not update cell's plugin in {d}: {e}")
     ensure_agy_usage_indicators(rt)
+    ensure_agy_statusline(rt)
 
 
 def ensure_agy_usage_indicators(rt: dict):
@@ -1782,6 +1783,134 @@ def ensure_agy_usage_indicators(rt: dict):
         arm_write(p, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
     except OSError:
         pass
+
+
+def ensure_agy_statusline(rt: dict):
+    """Wire cell's live statusLine into Antigravity CLI when unset (shows model, ctx %, 5h % and 7d %).
+    Leaves any custom user statusLine or disabled statusLine untouched."""
+    if rt.get("binary") != "agy" or not rt.get("home"):
+        return
+    p = Path(str(rt["home"])).expanduser() / "antigravity-cli" / "settings.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    cur = data.get("statusLine")
+    cmd = statusline_command()
+    changed = False
+    if cur is None:
+        data["statusLine"] = {"type": "command", "command": cmd}
+        changed = True
+    elif isinstance(cur, dict) and cur.get("enabled", True) is not False:
+        old_cmd = str(cur.get("command") or "")
+        if " statusline" in old_cmd and "cell" in old_cmd and old_cmd != cmd:
+            cur["command"] = cmd
+            changed = True
+    if changed:
+        # Avoid duplicate 'ctx %' on both the prompt divider and our status line
+        if data.get("usageIndicators") == ["context", "quota", "reset"]:
+            data["usageIndicators"] = ["quota", "reset"]
+        try:
+            arm_write(p, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+
+def _agy_quota_cache_path() -> Path:
+    d = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / APP
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "agy-quota.json"
+
+
+def _agy_quota_load() -> tuple:
+    p = _agy_quota_cache_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        buckets = d.get("buckets") if isinstance(d, dict) else None
+        at = float(d.get("at") or 0) if isinstance(d, dict) else 0.0
+        if isinstance(buckets, dict):
+            return buckets, max(0.0, time.time() - at)
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}, 1e9
+
+
+def _agy_quota_refresh_now(run=subprocess.run) -> dict:
+    """Fetch all Antigravity quota buckets via `agy usage --json` and save to ~/.cache/cell/agy-quota.json."""
+    exe = which("agy")
+    if not exe:
+        return {}
+    try:
+        r = run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=20)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return {}
+        data = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    groups = (((data.get("command") or {}).get("data") or {}).get("groups") or [])
+    buckets = {}
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        for b in g.get("buckets") or []:
+            if isinstance(b, dict) and b.get("id") and isinstance(b.get("remaining_fraction"), (int, float)):
+                buckets[str(b["id"])] = {
+                    "remaining_fraction": float(b["remaining_fraction"]),
+                    "reset_time": str(b.get("reset_time") or ""),
+                }
+    if buckets:
+        with contextlib.suppress(OSError):
+            arm_write(_agy_quota_cache_path(), json.dumps({"at": time.time(), "buckets": buckets}).encode("utf-8"))
+    return buckets
+
+
+def _agy_quota_refresh_async():
+    """Kick off a detached background `cell statusline --refresh-agy` at most once per 45s."""
+    lock = _agy_quota_cache_path().with_suffix(".lock")
+    try:
+        if lock.is_file() and time.time() - lock.stat().st_mtime < 45:
+            return
+        arm_write(lock, str(os.getpid()).encode("ascii"))
+    except OSError:
+        return
+    with contextlib.suppress(OSError):
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "statusline", "--refresh-agy"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, start_new_session=True)
+
+
+def _agy_bucket_ids(model_hint: str) -> tuple:
+    if re.search(r"\b(claude|opus|sonnet|haiku|fable|gpt|o[134])\b", model_hint or "", re.I):
+        return "3p-5h", "3p-weekly"
+    return "gemini-5h", "gemini-weekly"
+
+
+def _color_rem(label: str, pct: float, *, color: bool) -> str:
+    """Color a remaining-quota percentage (low remaining = warning/red, high = green)."""
+    s = f"{label} {round(pct):.0f}%"
+    if not color:
+        return s
+    if pct < 10:
+        return f"\x1b[38;2;255;123;102m{s}\x1b[0m"
+    if pct < 30:
+        return f"\x1b[38;2;255;218;54m{s}\x1b[0m"
+    return f"\x1b[38;2;120;210;120m{s}\x1b[0m"
+
+
+def _fmt_secs_in(secs) -> str:
+    if not isinstance(secs, (int, float)) or secs <= 0:
+        return ""
+    mins = (int(round(secs)) + 59) // 60
+    days, rem_m = divmod(mins, 1440)
+    hours, rem_m = divmod(rem_m, 60)
+    if days:
+        return f"{days}d{hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h{rem_m:02d}m" if rem_m else f"{hours}h"
+    return f"{rem_m}m"
 
 
 def statusline_command(name: str = "") -> str:
@@ -1833,24 +1962,54 @@ def _color_pct(label: str, pct: float, *, color: bool) -> str:
     return s
 
 
-def format_statusline(payload: dict, name: str = "", *, color: bool = False, now=None) -> str:
-    """Turn Claude Code's statusLine JSON payload into one short bottom-bar line."""
+def format_statusline(payload: dict, name: str = "", *, color: bool = False, now=None, cached_quota=None) -> str:
+    """Turn Claude Code's or Antigravity's statusLine JSON payload into one short bottom-bar line."""
     if not isinstance(payload, dict):
         return ""
+    is_agy = payload.get("product") == "antigravity" or isinstance(payload.get("quota"), dict)
+    width = payload.get("terminal_width")
+    narrow = isinstance(width, (int, float)) and 0 < width < 85
+
     parts = []
     if name:
         parts.append(f"\x1b[1m\x1b[38;2;255;148;20m{name}\x1b[0m" if color else name)
     model_obj = payload.get("model")
+    model_hint = ""
     if isinstance(model_obj, dict):
         m = str(model_obj.get("display_name") or model_obj.get("id") or "").strip()
+        model_hint = f"{model_obj.get('id') or ''} {m}"
+        if narrow and m:
+            m = re.sub(r"\s*\([^)]*\)$", "", m).replace("Gemini ", "").replace("Claude ", "").strip() or m
         if m:
             parts.append(m)
     elif isinstance(model_obj, str) and model_obj.strip():
-        parts.append(model_obj.strip())
+        model_hint = model_obj.strip()
+        parts.append(model_hint)
 
     ctx = payload.get("context_window")
     if isinstance(ctx, dict) and isinstance(ctx.get("used_percentage"), (int, float)):
         parts.append(_color_pct("ctx", float(ctx["used_percentage"]), color=color))
+
+    if is_agy:
+        merged = dict(cached_quota or {})
+        live_q = payload.get("quota")
+        if isinstance(live_q, dict):
+            for k, v in live_q.items():
+                if isinstance(v, dict) and isinstance(v.get("remaining_fraction"), (int, float)):
+                    merged[k] = v
+        id_5h, id_7d = _agy_bucket_ids(model_hint)
+        for bid, label in ((id_5h, "5h"), (id_7d, "7d")):
+            b = merged.get(bid)
+            if isinstance(b, dict) and isinstance(b.get("remaining_fraction"), (int, float)):
+                pct = max(0.0, min(100.0, float(b["remaining_fraction"]) * 100.0))
+                seg = _color_rem(label, pct, color=color)
+                if not narrow:
+                    rem = (_fmt_secs_in(b.get("reset_in_seconds")) if bid in (live_q or {})
+                           else "") or _fmt_reset_in(b.get("reset_time"), now=now)
+                    if rem:
+                        seg += f" ({rem})"
+                parts.append(seg)
+        return " · ".join(parts)
 
     rl = payload.get("rate_limits")
     if isinstance(rl, dict):
@@ -1866,14 +2025,26 @@ def format_statusline(payload: dict, name: str = "", *, color: bool = False, now
 
 
 def cmd_statusline(args, cfg):
-    """Render one status-bar line for Claude Code from JSON piped on stdin."""
+    """Render one status-bar line for Claude Code or Antigravity from JSON piped on stdin."""
+    if getattr(args, "refresh_agy", False):
+        _agy_quota_refresh_now()
+        return 0
     try:
         raw = sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}
     except (OSError, ValueError):
         return 0
+    cached_quota = None
+    if isinstance(data, dict) and (data.get("product") == "antigravity" or isinstance(data.get("quota"), dict)):
+        cached_quota, age = _agy_quota_load()
+        model_obj = data.get("model")
+        mhint = f"{model_obj.get('id', '')} {model_obj.get('display_name', '')}" if isinstance(model_obj, dict) else str(model_obj or "")
+        need = _agy_bucket_ids(mhint)
+        live_q = data.get("quota") if isinstance(data.get("quota"), dict) else {}
+        if age > 90 or any(k not in live_q and k not in cached_quota for k in need):
+            _agy_quota_refresh_async()
     use_color = not bool(os.environ.get("NO_COLOR")) and os.environ.get("TERM", "").lower() != "dumb"
-    line = format_statusline(data, getattr(args, "name", "") or "", color=use_color)
+    line = format_statusline(data, getattr(args, "name", "") or "", color=use_color, cached_quota=cached_quota)
     if line:
         print(line)
     return 0
@@ -14899,8 +15070,9 @@ def build_parser():
     sp.add_argument("runtime")
     sp.add_argument("event")
 
-    sp = sub.add_parser("statusline")            # Claude Code pipes session + subscription rate limits here
+    sp = sub.add_parser("statusline")            # Claude Code / Antigravity pipes session + quota JSON here
     sp.add_argument("--name", default="")
+    sp.add_argument("--refresh-agy", action="store_true")
 
     sp = sub.add_parser("templates", help="persona templates")
     sp.add_argument("action", nargs="?", default="list", choices=["list", "show"])
