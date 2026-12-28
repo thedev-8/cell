@@ -6849,7 +6849,7 @@ def voice_pick_tts_voice(text: str, vc: dict, lang: str = "", explicit_voice: st
     if lang.lower().startswith("lt"):
         return str(vc.get("tts_voice_lt") or VOICE_DEFAULTS["tts_voice_lt"])
     lt_hits = sum(1 for ch in text if ch in _VOICE_LT_CHARS)
-    if lt_hits >= 2 and not lang:
+    if lt_hits >= 1 and not lang:
         return str(vc.get("tts_voice_lt") or VOICE_DEFAULTS["tts_voice_lt"])
     return str(vc.get("tts_voice") or VOICE_DEFAULTS["tts_voice"])
 
