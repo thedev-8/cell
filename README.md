@@ -19,7 +19,7 @@ A self-hosted, fully-auditable alternative to [helo](https://github.com/ryha0008
 | Secrets | Written into the project's `settings.json` | **Only in the process env at launch**; never inside the project |
 | Git | Env dirs get committed (they hold your logins) | Added to `.git/info/exclude` automatically, from any subfolder or worktree; `doctor` flags leaks |
 | Health check | — | `cell doctor` |
-| Voice input | — | `cell voice`: speak prompts, transcribe voice notes, local Whisper or any speech API |
+| Voice input & read-aloud | — | `cell voice`: speak prompts, transcribe voice notes, or read the latest answer aloud (`Ctrl+Alt+S` hotkey, Edge neural EN/LT + offline fallback) |
 | Using the desktop | — | `cell arm`: the agent takes a screenshot, clicks, types and opens apps on your desktop (Linux X11, macOS, Windows); nothing to install |
 | MCP servers | — | `cell mcp`: one list for every agent, written into each claude env and into antigravity; servers you added yourself stay |
 | What did it cost | — | `cell usage`: real token counts from the session logs per blueprint, model and day, their value at API list prices, live quota |
@@ -219,7 +219,8 @@ cell provider [list|add|show|remove]
 cell runtime [list|add|install|remove]
 cell hooks [list|set|remove|import]
 cell templates [list|show]           personas: coding, assistant, devops + ~/.config/cell/templates/*.md
-cell voice [setup|listen|transcribe FILE…]   speak prompts, transcribe voice notes (local or API)
+cell voice [speak|stop|hotkey|listen|transcribe|setup]
+                                     read answers aloud (with global hotkey), speak prompts, transcribe voice notes
 cell arm [web|do|tree|look|click|move|drag|scroll|type|key|find|windows|focus|close|open|wait|on|off|log|setup]
                                      the agent's eyes and hands on the desktop and browser (cell arm ACTION -h)
 cell sessions [n] [--all] [-n N]     sessions in this folder with titles; type a number to open
@@ -593,14 +594,17 @@ left out before git sees them. `cell doctor` checks that the history has no
 remote and never held a key file. If `~/.config/cell` is already a git repo
 of your own, cell leaves it alone and the history stays off.
 
-## Voice input
+## Voice input & read-aloud
 
-Speak a prompt instead of typing it, or hand the agent a voice note. Whisper
-runs locally by default (private, offline, no key); any OpenAI-compatible
-speech API works too.
+Speak a prompt instead of typing it, transcribe voice notes, or hear the
+agent's latest answer read aloud with one key press.
 
 ```bash
-cell voice setup                          # own venv + faster-whisper, model "small", /voice skill
+cell voice setup                          # own venv + faster-whisper + Edge neural TTS, /voice skill
+cell voice hotkey                         # bind Ctrl+Alt+S (XFCE) to play/stop reading the latest answer
+cell voice speak                          # read the latest agent answer aloud (--clipboard, or pass TEXT)
+cell voice speak --toggle                 # play latest answer, or stop if already speaking
+cell voice stop                           # stop speaking right away
 cell voice listen                         # records until you pause 1.5 s (or Enter), prints the text
 cell voice transcribe note.ogg memo.m4a   # voice notes from your phone -> text
 cell run max --voice                      # speak the opening prompt, then the session starts
@@ -611,6 +615,12 @@ cell voice setup --language hi            # force a language (default: auto-dete
 cell voice setup --engine api --api-url https://api.groq.com/openai/v1 \
     --api-model whisper-large-v3-turbo --api-key-env GROQ_API_KEY     # or: cell keys set voice
 ```
+
+`cell voice speak` strips markdown symbols, links and long code blocks so answers
+read naturally, switches automatically between English and Lithuanian neural
+voices (with local `espeak`/`say` fallback offline), and auto-captures each
+Antigravity reply through the stop hook. Press `Ctrl+Alt+S` once to start
+listening and press it again to stop immediately.
 
 Inside Claude Code every env gets a `/voice` skill (seeded from
 `~/.config/cell/seed/claude/skills/voice/`): type `/voice` and speak, or paste

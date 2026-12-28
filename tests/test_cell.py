@@ -3346,3 +3346,149 @@ class TestArmSpeedups(FakeHome):
         self.assertEqual(seed.read_text(), cell.ARM_SKILL)
         self.assertIn("cell arm web", (self.home / ".gemini" / "config" / "plugins" / "cell" / "skills" / "arm" / "SKILL.md").read_text())
 
+
+class TestVoiceSpeak(FakeHome):
+    """Offline tests for cell voice speak, stop, hotkey, markdown cleanup, and stop-hook capture."""
+
+    def _patch(self, name, value):
+        old = getattr(cell, name)
+        setattr(cell, name, value)
+        self.addCleanup(setattr, cell, name, old)
+
+    def test_markdown_cleaning_chunking_and_language_voice_picker(self):
+        raw = (
+            "### Done — **cell 2.15.0**\n\n"
+            "- Updated [cell](file:///home/me/work/cell/cell) and https://example.com/docs\n"
+            "- Run `cell voice speak` now.\n\n"
+            "```python\nfor i in range(10):\n    print(i)\n```\n\n"
+            "| Key | Value |\n| --- | --- |\n| Speed | Fast |\n"
+        )
+        clean = cell.voice_clean_for_speech(raw)
+        self.assertIn("Done — cell 2.15.0", clean)
+        self.assertIn("Updated cell and", clean)
+        self.assertNotIn("file://", clean)
+        self.assertNotIn("https://", clean)
+        self.assertIn("Code block.", clean)
+        self.assertIn("Speed, Fast", clean)
+        self.assertNotIn("---", clean)
+
+        # Chunker keeps first chunk short for low latency and preserves all words
+        long_text = " ".join(f"Sentence number {i} is here." for i in range(40))
+        chunks = cell.voice_split_chunks(long_text, first_max=160, rest_max=400)
+        self.assertGreater(len(chunks), 2)
+        self.assertLessEqual(len(chunks[0]), 160)
+        self.assertTrue(all(len(c) <= 400 for c in chunks[1:]))
+
+        vc = dict(cell.VOICE_DEFAULTS)
+        self.assertEqual(cell.voice_pick_tts_voice("Hello world", vc), "en-US-AndrewMultilingualNeural")
+        self.assertEqual(cell.voice_pick_tts_voice("Labas, šiandien graži diena", vc), "lt-LT-LeonasNeural")
+        self.assertEqual(cell.voice_pick_tts_voice("Hello", vc, lang="lt"), "lt-LT-LeonasNeural")
+        self.assertEqual(cell.voice_pick_tts_voice("Hello", vc, explicit_voice="en-US-AvaNeural"), "en-US-AvaNeural")
+
+        # Negative --rate passes cleanly through rewrite_argv
+        self.assertEqual(cell.rewrite_argv(["voice", "speak", "--rate", "-15%", "hello"]),
+                         ["voice", "speak", "--rate=-15%", "hello"])
+
+    def test_hook_capture_and_latest_answer_skips_subagents(self):
+        # Main agy transcript + newer subagent transcript
+        main_log = self.home / ".gemini" / "antigravity-cli" / "brain" / "main-1111" / ".system_generated" / "logs" / "transcript.jsonl"
+        sub_log = self.home / ".gemini" / "antigravity-cli" / "brain" / "sub-2222" / ".system_generated" / "logs" / "transcript.jsonl"
+        main_log.parent.mkdir(parents=True)
+        sub_log.parent.mkdir(parents=True)
+        main_log.write_text(
+            jl({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"})
+            + jl({"type": "PLANNER_RESPONSE", "content": "Main answer from transcript."})
+        )
+        sub_log.write_text(
+            jl({"type": "USER_INPUT", "source": "SUBAGENT", "content": "do helper work"})
+            + jl({"type": "PLANNER_RESPONSE", "content": "Internal subagent noise."})
+        )
+        os.utime(main_log, (1000, 1000))
+        os.utime(sub_log, (2000, 2000))
+        got = cell.voice_last_answer()
+        self.assertEqual(got["text"], "Main answer from transcript.", "subagent transcript is ignored")
+
+        # Hook capture saves newer reply and wins over older transcript
+        main_log.write_text(
+            jl({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"})
+            + jl({"type": "PLANNER_RESPONSE", "content": "Fresh reply saved by stop hook."})
+        )
+        cell.voice_capture_hook_answer(
+            {"session_log": "agy"},
+            {"conversationId": "main-1111", "transcriptPath": str(main_log), "terminationReason": "STOP"},
+            str(self.tmp),
+        )
+        got2 = cell.voice_last_answer()
+        self.assertEqual((got2["source"], got2["text"]), ("hook", "Fresh reply saved by stop hook."))
+
+        # Subagent stop payload must NOT overwrite last-answer.json
+        cell.voice_capture_hook_answer(
+            {"session_log": "agy"},
+            {"conversationId": "sub-2222", "rootConversationId": "main-1111", "transcriptPath": str(sub_log)},
+            str(self.tmp),
+        )
+        self.assertEqual(cell.voice_last_answer()["text"], "Fresh reply saved by stop hook.")
+
+    def test_speak_dry_run_fallback_toggle_stop_and_hotkey(self):
+        cell.voice_save_last_answer("Testing **voice** output.")
+        ns = Namespace(action="speak", files=[], language=None, tts_voice=None, rate=None, tts_engine="auto",
+                       clipboard=False, toggle=False, notify=False, dry_run=True, quiet=True, json=False)
+        res = cell.voice_speak(ns, self.cfg)
+        self.assertEqual(res["text"], "Testing voice output.")
+        self.assertEqual(res["voice"], "en-US-AndrewMultilingualNeural")
+
+        # Fallback to local TTS when Edge driver exits with code 42
+        fake_py = self.tmp / "fake_py"
+        fake_py.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('{\"fallback\":\"offline\"}\\n')\nsys.exit(42)\n")
+        fake_py.chmod(0o755)
+        spoken_log = self.tmp / "local_tts.txt"
+        fake_local = self.tmp / "fake_espeak"
+        fake_local.write_text(f"#!/usr/bin/env python3\nimport pathlib, sys\npathlib.Path({str(spoken_log)!r}).write_text(sys.stdin.read())\n")
+        fake_local.chmod(0o755)
+        self._patch("voice_python", lambda vc: fake_py)
+        self._patch("find_player", lambda: ["true"])
+        self._patch("find_local_tts", lambda lang="": [str(fake_local)])
+        self._patch("voice_notify", lambda *a, **k: None)
+
+        res2 = cell.voice_speak(Namespace(**{**vars(ns), "dry_run": False}), self.cfg)
+        self.assertEqual(res2["engine"], "local")
+        self.assertEqual(spoken_log.read_text(), "Testing voice output.")
+
+        # Toggle stops an already-running tracked speaker process cleanly
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: sleeper.poll() is None and sleeper.kill())
+        cell._voice_write_pid(sleeper.pid)
+        stopped = cell.voice_speak(Namespace(**{**vars(ns), "dry_run": False, "toggle": True}), self.cfg)
+        self.assertTrue(stopped.get("stopped"))
+        sleeper.wait(timeout=2)
+        self.assertFalse(cell.voice_pid_path().exists())
+
+        # Hotkey normalization + XFCE xfconf-query bind & --off removal
+        self.assertEqual(cell._voice_norm_hotkey("Ctrl+Alt+S"), "<Primary><Alt>s")
+        self.assertEqual(cell._voice_hotkey_label("<Primary><Alt>s"), "Ctrl+Alt+S")
+        xf_log = self.tmp / "xfconf.log"
+        fake_xf = self.tmp / "bin" / "xfconf-query"
+        fake_xf.write_text(f"#!/usr/bin/env python3\nimport pathlib, sys\nwith pathlib.Path({str(xf_log)!r}).open('a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n")
+        fake_xf.chmod(0o755)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cell.voice_hotkey(Namespace(files=["Ctrl+Alt+S"], off=False), cell.load_config())
+            cell.voice_hotkey(Namespace(files=[], off=True), cell.load_config())
+        lines = xf_log.read_text().splitlines()
+        self.assertIn("/commands/custom/<Primary><Alt>s", lines[0])
+        self.assertIn("voice speak --toggle --notify", lines[0])
+        self.assertIn("-r", lines[1])
+
+        # Antigravity plugin gets updated /voice skill automatically
+        seed = cell.write_voice_skill()
+        seed.write_text("older\n<!-- managed by cell -->\n")
+        cfg = cell.load_config()
+        cfg["blueprints"]["agy"] = {"runtime": "antigravity", "provider": "google", "auth": "login"}
+        cell.save_config(cfg)
+        proj = self.tmp / "proj_v"
+        proj.mkdir()
+        cfg2 = cell.load_config()
+        plan = cell.build_plan(cfg2, "agy", proj)
+        cell.write_instance(plan, cfg2, proj)
+        self.assertIn("cell voice speak", (self.home / ".gemini" / "config" / "plugins" / "cell" / "skills" / "voice" / "SKILL.md").read_text())
+
+

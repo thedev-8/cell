@@ -65,8 +65,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.14.0"
-WHATS_NEW = "Faster desktop & web navigation (cell arm): 2-stage OCR + fast PNG + adaptive waits, chained multi-step batching (cell arm do), Linux AT-SPI2 UI tree (cell arm tree + instant click --text), and Chrome DevTools browser fast lane (cell arm web)"
+VERSION = "2.15.0"
+WHATS_NEW = "Read agent answers aloud (cell voice speak / stop / hotkey): press Ctrl+Alt+S anywhere to hear the latest answer in natural neural voice (English + Lithuanian, offline fallback) and press again to stop"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -1953,6 +1953,10 @@ def run_bridged_hook(cfg, runtime: str, key: str, payload) -> dict:
             learn_sweep(cfg)
         except OSError as e:
             print(f"cell learn: {e}", file=sys.stderr)
+        try:                                     # save latest reply so 'cell voice speak' / global hotkey reads it
+            voice_capture_hook_answer(rt, payload, cwd)
+        except OSError:
+            pass
     if not cmd or not (cfg["blueprints"][name].get("hooks") or {}).get(key, True):
         return {}                                # no such hook, or the blueprint has it off
     event = bridge_event(rt, key, payload)
@@ -2025,9 +2029,11 @@ def write_instance(plan, cfg, cwd: Path):
     if plan["rt"].get("config") == "claude" or plan["rt"].get("plugin_dir"):
         ensure_howto_skill()
         refresh_arm_skill()
+        refresh_voice_skill()
     copied = copy_seed(plan)
     if plan["rt"].get("config") == "claude":
         refresh_arm_skill(env_dir)
+        refresh_voice_skill(env_dir)
     git_exclude_persona(cwd, plan["rt"])
     write_persona(plan)
     write_project_memory(plan, cwd, get_runtimes(cfg))
@@ -4717,9 +4723,13 @@ Desktop eyes & hands (cell arm — Linux X11, macOS, Windows; nothing to install
   Linux on Wayland: log in with the "Xorg" / "X11" session instead (cell arm
   setup explains the steps).
 
-Voice input (cell voice):
-  Speak prompts instead of typing, or transcribe audio/voice notes:
-    cell voice setup                    pick private local Whisper or a speech API
+Voice input & read-aloud (cell voice):
+  Speak prompts, transcribe audio/voice notes, or listen to the agent's answer:
+    cell voice setup                    pick private local Whisper + neural TTS
+    cell voice speak                    read the latest agent answer aloud
+    cell voice speak --toggle           play latest answer, or stop if speaking
+    cell voice stop                     stop speaking right away
+    cell voice hotkey                   bind global desktop hotkey (Ctrl+Alt+S)
     cell max --voice                    speak your opening prompt before launch
     cell voice listen --copy            dictate and copy text to clipboard
     cell voice transcribe note.ogg      transcribe audio files (or use /voice in chat)
@@ -6214,10 +6224,85 @@ VOICE_DEFAULTS = {
     "api_url": "https://api.openai.com/v1",
     "api_model": "whisper-1",
     "api_key_env": "OPENAI_API_KEY",
+    "tts_engine": "auto",         # auto (edge neural -> local fallback) | edge | local
+    "tts_voice": "en-US-AndrewMultilingualNeural",
+    "tts_voice_lt": "lt-LT-LeonasNeural",
+    "tts_rate": "+8%",
+    "hotkey": "<Primary><Alt>s",
 }
 VOICE_RATE = 16000
 VOICE_CHUNK = VOICE_RATE // 10 * 2        # 100 ms of s16 mono
-VOICE_PIP = ["faster-whisper", "av<19"]   # PyAV 19 broke faster-whisper's audio decoding (metadata_errors)
+VOICE_PIP = ["faster-whisper", "av<19", "edge-tts"]   # PyAV 19 broke faster-whisper's audio decoding (metadata_errors)
+
+VOICE_TTS_DRIVER = r'''
+import asyncio, io, json, signal, subprocess, sys
+a = json.loads(sys.argv[1])
+try:
+    import av, edge_tts
+except ImportError as e:
+    sys.stderr.write(json.dumps({"fallback": f"missing module: {e}"}) + "\n")
+    sys.exit(42)
+
+player = None
+def _stop(_sig, _frame):
+    if player and player.poll() is None:
+        player.terminate()
+    sys.exit(0)
+for _s in (signal.SIGTERM, signal.SIGINT):
+    try:
+        signal.signal(_s, _stop)
+    except (ValueError, OSError):
+        pass
+
+async def synth_pcm(text: str, voice: str, rate: str) -> bytes:
+    comm = edge_tts.Communicate(text, voice=voice, rate=rate)
+    mp3 = bytearray()
+    async for chunk in comm.stream():
+        if chunk.get("type") == "audio":
+            mp3.extend(chunk["data"])
+    if not mp3:
+        return b""
+    pcm = bytearray()
+    with av.open(io.BytesIO(bytes(mp3)), format="mp3") as cont:
+        stream = cont.streams.audio[0]
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
+        for frame in cont.decode(stream):
+            for r in resampler.resample(frame):
+                pcm.extend(bytes(r.planes[0]))
+    return bytes(pcm)
+
+async def main():
+    global player
+    chunks = a["chunks"]
+    voice, rate, cmd = a["voice"], a["rate"], a["player"]
+    try:
+        first = await synth_pcm(chunks[0], voice, rate)
+    except Exception as e:
+        sys.stderr.write(json.dumps({"fallback": str(e)[:200]}) + "\n")
+        sys.exit(42)
+    player = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        nxt = asyncio.create_task(synth_pcm(chunks[1], voice, rate)) if len(chunks) > 1 else None
+        cur = first
+        for i in range(len(chunks)):
+            if cur and player.stdin:
+                await asyncio.to_thread(player.stdin.write, cur)
+                await asyncio.to_thread(player.stdin.flush)
+            if nxt is not None:
+                cur = await nxt
+                nxt = asyncio.create_task(synth_pcm(chunks[i + 2], voice, rate)) if i + 2 < len(chunks) else None
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        if player.stdin:
+            try:
+                player.stdin.close()
+            except OSError:
+                pass
+        player.wait()
+
+asyncio.run(main())
+'''
 
 WHISPER_DRIVER = r'''
 import json, os, sys
@@ -6237,20 +6322,27 @@ text = " ".join(s.text.strip() for s in segs if s.text.strip())
 print(json.dumps({"text": text, "language": info.language, "duration": round(info.duration, 1)}))
 '''
 
+VOICE_SKILL_MARK = "managed by cell"
+VOICE_SKILL_OLD = ("1fd3a6299af7073434d8e0695880dcfb8f91a4d9b19eb9c006da4338e06602d4",)
+
 VOICE_SKILL = '''---
 name: voice
-description: Voice input through cell. Use when the user types /voice, asks you to listen, wants to speak instead of typing, or gives an audio or voice-note file (.ogg .opus .m4a .mp3 .wav .webm .flac) to transcribe, understand or act on.
+description: Voice input and read-aloud through cell. Use when the user types /voice, asks you to listen, asks you to read an answer aloud, wants to speak instead of typing, or gives an audio or voice-note file (.ogg .opus .m4a .mp3 .wav .webm .flac) to transcribe, understand or act on.
 ---
 
-# Voice input (cell voice)
+# Voice input & read-aloud (cell voice)
 
-Both commands print the transcript on stdout; status goes to stderr.
+Both input commands print the transcript on stdout; status goes to stderr.
 
 - **Spoken prompt:** run `cell voice listen` immediately, without asking first. It records from the microphone until the speaker pauses for about 1.5 s (60 s max). Treat the transcript as the user's message: quote it back in one short line, then act on it.
 - **Voice file:** run `cell voice transcribe <file>` (several files: all in one command). Quote the transcript in one line, then act on it.
-- Options: `--language xx` forces a language (default auto-detect); `--seconds N` records a fixed length.
+- **Read answer aloud:** `cell voice speak` reads the latest agent answer aloud (`cell voice speak "text"` reads specific text, `cell voice speak --clipboard` reads the clipboard, `cell voice speak --toggle` plays or stops, `cell voice stop` stops immediately).
+- **Global hotkey:** `cell voice hotkey` binds `Ctrl+Alt+S` (on XFCE) to `cell voice speak --toggle --notify` so one press plays the latest answer and a second press stops it.
+- Options: `--language xx` forces a language (default auto-detect); `--seconds N` records a fixed length; `--voice NAME` and `--rate +10%` control speech output.
 
 If the output says the microphone captured only silence, tell the user the mic is not reaching the system (in a VM: enable audio input in the VM settings) and offer to transcribe a voice file instead. If it says voice is not set up, tell them to run `cell voice setup`.
+
+<!-- managed by cell: this file is updated together with cell. Delete this line to keep your own edits. -->
 '''
 
 
@@ -6465,11 +6557,503 @@ def _copy_clipboard(text: str):
     return False
 
 
+def voice_skill_managed(text: str) -> bool:
+    return VOICE_SKILL_MARK in text or hashlib.sha256(text.encode()).hexdigest() in VOICE_SKILL_OLD
+
+
 def write_voice_skill() -> Path:
     p = seed_dir("claude") / "skills" / "voice" / "SKILL.md"
+    if p.is_file() and p.read_text(encoding="utf-8") == VOICE_SKILL:
+        return p
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(VOICE_SKILL, encoding="utf-8")
     return p
+
+
+def refresh_voice_skill(env_dir=None):
+    seed = seed_dir("claude") / "skills" / "voice" / "SKILL.md"
+    try:
+        if not seed.is_file():
+            return
+        text = seed.read_text(encoding="utf-8")
+        if env_dir is None:
+            if text != VOICE_SKILL and voice_skill_managed(text):
+                write_voice_skill()
+            return
+        copy = Path(env_dir) / "skills" / "voice" / "SKILL.md"
+        if copy.is_file():
+            mine = copy.read_text(encoding="utf-8")
+            if mine != text and voice_skill_managed(mine):
+                copy.write_text(text, encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def voice_cache_dir() -> Path:
+    d = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / APP / "voice"
+    d.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(d, 0o700)
+    return d
+
+
+def voice_last_answer_path() -> Path:
+    return voice_cache_dir() / "last-answer.json"
+
+
+def voice_pid_path() -> Path:
+    return voice_cache_dir() / "speak.pid"
+
+
+def voice_save_last_answer(text: str, cwd: str = "", runtime: str = "", sid: str = ""):
+    text = (text or "").strip()
+    if not text:
+        return
+    payload = {"text": text, "cwd": cwd, "runtime": runtime, "sid": sid, "at": time.time()}
+    arm_write(voice_last_answer_path(), json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _voice_last_from_transcript(path: Path, form: str = "agy") -> str:
+    _, events = SESSION_LOGS[form]
+    last = ""
+    try:
+        for role, content in events(path):
+            if role == "assistant" and content.strip():
+                last = content.strip()
+    except OSError:
+        return ""
+    return last
+
+
+def voice_capture_hook_answer(rt: dict, payload: dict, cwd: str = ""):
+    """Called from hook-bridge stop: save the latest main-agent answer to ~/.cache/cell/voice/."""
+    if not isinstance(payload, dict):
+        return
+    sid = str(payload.get("conversationId") or "")
+    if payload.get("rootConversationId") not in (None, "", sid):
+        return
+    if payload.get("terminationReason") in ("USER_CANCELED", "ERROR"):
+        return
+    tpath = payload.get("transcriptPath")
+    form = rt.get("session_log") or "agy"
+    if not isinstance(tpath, str) or not tpath or form not in SESSION_LOGS:
+        return
+    p = Path(tpath)
+    if not p.is_file():
+        return
+    text = _voice_last_from_transcript(p, form)
+    if text:
+        voice_save_last_answer(text, cwd=cwd, runtime=form, sid=sid)
+
+
+def voice_last_answer(cwd: Path = None, from_clipboard: bool = False) -> dict:
+    """Find the most recent agent answer (saved by stop hook, or newest agy/claude transcript)."""
+    if from_clipboard:
+        clip = (clipboard_read() or "").strip()
+        if not clip:
+            raise CellError("clipboard is empty (copy some text first, or drop --clipboard)")
+        return {"text": clip, "source": "clipboard", "at": time.time()}
+
+    candidates = []
+    saved_path = voice_last_answer_path()
+    if saved_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            d = json.loads(saved_path.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and isinstance(d.get("text"), str) and d["text"].strip():
+                candidates.append((float(d.get("at") or saved_path.stat().st_mtime), "hook", d["text"].strip()))
+
+    # Also scan recent Antigravity main-chat transcripts so the hotkey works even if a hook didn't fire
+    brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    if brain.is_dir():
+        logs = []
+        with contextlib.suppress(OSError):
+            for p in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+                with contextlib.suppress(OSError):
+                    logs.append((p.stat().st_mtime, p))
+        logs.sort(key=lambda t: t[0], reverse=True)
+        for mtime, p in logs[:6]:
+            try:
+                head = p.read_bytes()
+            except OSError:
+                continue
+            if b"USER_EXPLICIT" not in head:
+                continue                          # skip subagent transcripts
+            text = _voice_last_from_transcript(p, "agy")
+            if text:
+                candidates.append((mtime, f"agy:{p.parent.parent.parent.name[:8]}", text))
+                break
+
+    # Fallback: newest Claude session in cwd if any
+    if cwd and cwd.is_dir():
+        clogs = []
+        with contextlib.suppress(OSError):
+            for p in cwd.glob(".claude-env-*/projects/*/*.jsonl"):
+                with contextlib.suppress(OSError):
+                    clogs.append((p.stat().st_mtime, p))
+        clogs.sort(key=lambda t: t[0], reverse=True)
+        for mtime, p in clogs[:2]:
+            text = _voice_last_from_transcript(p, "claude")
+            if text:
+                candidates.append((mtime, f"claude:{p.stem[:8]}", text))
+                break
+
+    if not candidates:
+        raise CellError("no recent agent answer found yet.\n"
+                        "  tip: cell voice speak \"hello\"   or   cell voice speak --clipboard")
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    at, src, text = candidates[0]
+    return {"text": text, "source": src, "at": at}
+
+
+_VOICE_LT_CHARS = set("ąčęėįšųūžĄČĘĖĮŠŲŪŽ")
+
+
+def voice_clean_for_speech(text: str, max_chars: int = 12000) -> str:
+    """Turn markdown/terminal replies into clean, natural text for speech synthesis."""
+    s = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"<!--.*?-->", " ", s, flags=re.S)
+
+    def _code_block(m):
+        body = (m.group(1) or "").strip()
+        if "\n" not in body and 0 < len(body) <= 80:
+            return f" {body} "
+        return "\nCode block.\n"
+
+    s = re.sub(r"```[a-zA-Z0-9_+-]*\n?(.*?)```", _code_block, s, flags=re.S)
+    s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\b(?:https?|file)://\S+", "", s)
+    s = re.sub(r"`([^`\n]+)`", r"\1", s)
+    lines = []
+    for raw in s.splitlines():
+        ln = raw.strip()
+        if not ln:
+            lines.append("")
+            continue
+        if re.fullmatch(r"[\s|:\-=_─━*#]+", ln):
+            continue                              # table divider or horizontal rule
+        ln = re.sub(r"^#{1,6}\s+", "", ln)
+        ln = re.sub(r"^>\s*", "", ln)
+        ln = re.sub(r"^[-*+•▸▪]\s+", "", ln)
+        if "|" in ln and ln.count("|") >= 2:
+            ln = ", ".join(part.strip() for part in ln.strip("|").split("|") if part.strip())
+        ln = re.sub(r"(\*\*|__)(.+?)\1", r"\2", ln)
+        ln = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", ln)
+        ln = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", ln)
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if ln:
+            lines.append(ln)
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if len(out) > max_chars:
+        cut = out.rfind(" ", 0, max_chars)
+        out = out[:cut if cut > max_chars // 2 else max_chars].rstrip() + ". Truncated."
+    return out
+
+
+def voice_split_chunks(text: str, first_max: int = 260, rest_max: int = 850) -> list:
+    """Split text into speech chunks: short first chunk for fast start, larger chunks after."""
+    paras = [p.strip() for p in re.split(r"\n+", text) if p.strip()]
+    units = []
+    for p in paras:
+        if len(p) <= rest_max:
+            units.append(p)
+        else:
+            units.extend(s.strip() for s in re.split(r"(?<=[.!?])\s+", p) if s.strip())
+    chunks, cur = [], ""
+    for u in units:
+        limit = first_max if not chunks else rest_max
+        if len(u) > limit:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            while len(u) > limit:
+                cut = u.rfind(" ", 0, limit)
+                if cut <= 0:
+                    cut = limit
+                chunks.append(u[:cut].strip())
+                u = u[cut:].strip()
+                limit = rest_max
+            cur = u
+        elif not cur:
+            cur = u
+        elif len(cur) + 1 + len(u) <= limit:
+            cur = f"{cur}\n{u}"
+        else:
+            chunks.append(cur)
+            cur = u
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def voice_pick_tts_voice(text: str, vc: dict, lang: str = "", explicit_voice: str = "") -> str:
+    if explicit_voice:
+        return explicit_voice
+    if lang.lower().startswith("lt"):
+        return str(vc.get("tts_voice_lt") or VOICE_DEFAULTS["tts_voice_lt"])
+    lt_hits = sum(1 for ch in text if ch in _VOICE_LT_CHARS)
+    if lt_hits >= 2 and not lang:
+        return str(vc.get("tts_voice_lt") or VOICE_DEFAULTS["tts_voice_lt"])
+    return str(vc.get("tts_voice") or VOICE_DEFAULTS["tts_voice"])
+
+
+def find_player():
+    """Command that plays raw s16le 24 kHz mono PCM from stdin."""
+    if which("paplay"):
+        return ["paplay", "--raw", "--format=s16le", "--rate=24000", "--channels=1"]
+    if which("pw-play"):
+        return ["pw-play", "--raw", "--format", "s16", "--rate", "24000", "--channels", "1", "-"]
+    if which("aplay"):
+        return ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1", "-"]
+    return None
+
+
+def find_local_tts(lang: str = ""):
+    plat = platform_name()
+    if plat == "macos" and which("say"):
+        return ["say"]
+    if plat == "linux":
+        for exe in ("espeak-ng", "espeak"):
+            if which(exe):
+                return [exe, "-s", "175"] + (["-v", "lt"] if lang.lower().startswith("lt") else [])
+        if which("spd-say"):
+            return ["spd-say", "-w"]
+    return None
+
+
+def voice_notify(title: str, body: str):
+    if platform_name() == "linux" and which("notify-send"):
+        with contextlib.suppress(OSError):
+            subprocess.Popen(["notify-send", "-t", "1800", "-a", "cell", title, body],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _voice_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if platform_name() == "linux":
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").lower()
+            if not any(tok in cmd for tok in ("python", "cell", "paplay", "pw-play", "aplay", "espeak", "spd-say")):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def voice_stop(quiet: bool = False, notify: bool = False) -> bool:
+    """Stop any currently playing 'cell voice speak' process group cleanly."""
+    p = voice_pid_path()
+    if not p.is_file():
+        return False
+    try:
+        info = json.loads(p.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        pgid = int(info.get("pgid") or pid)
+    except (OSError, ValueError, TypeError):
+        p.unlink(missing_ok=True)
+        return False
+    alive = _voice_pid_alive(pid)
+    p.unlink(missing_ok=True)
+    if not alive:
+        return False
+    try:
+        if os.name != "nt" and pgid > 1:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and _voice_pid_alive(pid):
+        time.sleep(0.03)
+    if _voice_pid_alive(pid):
+        with contextlib.suppress(OSError):
+            if os.name != "nt" and pgid > 1:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+    if notify:
+        voice_notify("Cell Voice", "Stopped")
+    if not quiet and sys.stderr.isatty():
+        sys.stderr.write("stopped speaking\n")
+    return True
+
+
+def _voice_write_pid(pid: int):
+    pgid = pid
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            pgid = os.getpgid(pid)
+    arm_write(voice_pid_path(), json.dumps({"pid": pid, "pgid": pgid, "at": time.time()}).encode("utf-8"))
+
+
+def _voice_clear_pid(pid: int):
+    p = voice_pid_path()
+    try:
+        info = json.loads(p.read_text(encoding="utf-8"))
+        if int(info.get("pid") or 0) == pid:
+            p.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def voice_speak(args, cfg) -> dict:
+    """Speak text or the latest agent answer aloud. With --toggle, stops if already speaking."""
+    quiet = bool(getattr(args, "quiet", False))
+    notify = bool(getattr(args, "notify", False) or getattr(args, "toggle", False))
+    if getattr(args, "toggle", False) and voice_stop(quiet=quiet, notify=notify):
+        return {"stopped": True, "text": "stopped"}
+
+    vc = voice_cfg(cfg)
+    raw_words = list(getattr(args, "files", None) or [])
+    if raw_words == ["-"]:
+        raw = sys.stdin.read().strip()
+        source = "stdin"
+        if not raw:
+            raise CellError("stdin was empty")
+    elif raw_words:
+        raw = " ".join(raw_words).strip()
+        source = "arg"
+    else:
+        found = voice_last_answer(Path.cwd(), from_clipboard=bool(getattr(args, "clipboard", False)))
+        raw, source = found["text"], found["source"]
+
+    clean = voice_clean_for_speech(raw)
+    if not clean:
+        raise CellError("nothing speakable in the latest answer")
+    lang = getattr(args, "language", None) or vc.get("language") or ""
+    tts_voice = voice_pick_tts_voice(clean, vc, lang=lang, explicit_voice=getattr(args, "tts_voice", None) or "")
+    rate = getattr(args, "rate", None) or str(vc.get("tts_rate") or VOICE_DEFAULTS["tts_rate"])
+    engine = getattr(args, "tts_engine", None) or str(vc.get("tts_engine") or "auto")
+    chunks = voice_split_chunks(clean)
+
+    if getattr(args, "dry_run", False):
+        return {"source": source, "voice": tts_voice, "rate": rate, "engine": engine,
+                "chunks": len(chunks), "chars": len(clean), "text": clean}
+
+    voice_stop(quiet=True)
+    if notify:
+        hk = _voice_hotkey_label(str(vc.get("hotkey") or VOICE_DEFAULTS["hotkey"]))
+        voice_notify("Cell Voice", f"Speaking… ({hk} to stop)")
+    if not quiet and sys.stderr.isatty():
+        sys.stderr.write(f"● speaking ({tts_voice}, {len(clean)} chars) — Ctrl-C or 'cell voice stop' to stop\n")
+
+    used_engine = "edge"
+    py = voice_python(vc)
+    player = find_player()
+    fallback_reason = ""
+    if engine in ("auto", "edge") and py.exists() and player:
+        payload = json.dumps({"chunks": chunks, "voice": tts_voice, "rate": rate, "player": player})
+        proc = subprocess.Popen([str(py), "-", payload], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        _voice_write_pid(proc.pid)
+        try:
+            _, err = proc.communicate(input=VOICE_TTS_DRIVER)
+        except KeyboardInterrupt:
+            voice_stop(quiet=True)
+            return {"stopped": True, "text": "stopped"}
+        finally:
+            _voice_clear_pid(proc.pid)
+        if proc.returncode == 0 or proc.returncode in (-signal.SIGTERM, -signal.SIGKILL, 143):
+            return {"source": source, "voice": tts_voice, "engine": used_engine, "chars": len(clean),
+                    "text": f"spoke {len(clean)} chars ({tts_voice})"}
+        if proc.returncode == 42 and engine == "auto":
+            fallback_reason = (err or "").strip()
+        else:
+            detail = ((err or "").strip().splitlines() or ["TTS playback failed"])[-1]
+            raise CellError(f"speech failed: {detail}")
+    elif engine == "edge":
+        raise CellError("Edge neural TTS needs cell's voice venv + audio player (paplay/pw-play/aplay).\n"
+                        "  install: cell voice setup")
+
+    # Local offline fallback (espeak-ng / espeak / spd-say / macOS say)
+    local_cmd = find_local_tts(lang="lt" if tts_voice == vc.get("tts_voice_lt") else lang)
+    if not local_cmd:
+        raise CellError("no speech synthesizer available.\n"
+                        + (f"  online TTS note: {fallback_reason}\n" if fallback_reason else "")
+                        + "  install edge-tts: cell voice setup   or offline: sudo apt install espeak-ng")
+    used_engine = Path(local_cmd[0]).name
+    proc = subprocess.Popen(local_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    _voice_write_pid(proc.pid)
+    try:
+        proc.communicate(input=clean)
+    except KeyboardInterrupt:
+        voice_stop(quiet=True)
+        return {"stopped": True, "text": "stopped"}
+    finally:
+        _voice_clear_pid(proc.pid)
+    return {"source": source, "voice": used_engine, "engine": "local", "chars": len(clean),
+            "text": f"spoke {len(clean)} chars ({used_engine})"}
+
+
+def _voice_hotkey_label(xfce_key: str) -> str:
+    return (xfce_key.replace("<Primary>", "Ctrl+").replace("<Control>", "Ctrl+")
+            .replace("<Alt>", "Alt+").replace("<Super>", "Super+").replace("<Shift>", "Shift+"))
+
+
+def _voice_norm_hotkey(raw: str) -> str:
+    s = raw.strip()
+    if "<" in s and ">" in s:
+        return s
+    parts = [p.strip() for p in s.split("+") if p.strip()]
+    if not parts:
+        raise CellError("hotkey cannot be empty (example: Ctrl+Alt+S)")
+    mods = {"ctrl": "<Primary>", "control": "<Primary>", "primary": "<Primary>",
+            "alt": "<Alt>", "super": "<Super>", "win": "<Super>", "shift": "<Shift>"}
+    out = []
+    for p in parts[:-1]:
+        m = mods.get(p.lower())
+        if not m:
+            raise CellError(f"unknown modifier {p!r} (use Ctrl, Alt, Super, Shift)")
+        out.append(m)
+    key = parts[-1]
+    out.append(key.lower() if len(key) == 1 else key)
+    return "".join(out)
+
+
+def voice_hotkey(args, cfg):
+    """Bind or remove a global desktop shortcut for 'cell voice speak --toggle --notify'."""
+    vc = voice_cfg(cfg)
+    raw_words = list(getattr(args, "files", None) or [])
+    key = _voice_norm_hotkey(raw_words[0]) if raw_words else str(vc.get("hotkey") or VOICE_DEFAULTS["hotkey"])
+    cell_bin = which("cell") or str(Path(sys.argv[0]).resolve())
+    cmd = f"{cell_bin} voice speak --toggle --notify"
+    prop = f"/commands/custom/{key}"
+    label = _voice_hotkey_label(key)
+
+    if getattr(args, "off", False):
+        if platform_name() == "linux" and which("xfconf-query"):
+            r = subprocess.run(["xfconf-query", "-c", "xfce4-keyboard-shortcuts", "-p", prop, "-r"],
+                               capture_output=True, text=True)
+            if r.returncode == 0:
+                print(f"removed global hotkey {label}")
+            else:
+                print(f"hotkey {label} was not set in XFCE")
+        else:
+            print(f"remove your desktop shortcut for: {cmd}")
+        return
+
+    if platform_name() == "linux" and which("xfconf-query"):
+        r = subprocess.run(["xfconf-query", "-c", "xfce4-keyboard-shortcuts", "-p", prop,
+                            "-n", "-t", "string", "-s", cmd], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise CellError(f"could not set XFCE shortcut {label}: {(r.stderr or r.stdout).strip()}")
+        cfg["voice"] = {**vc, "hotkey": key}
+        save_config(cfg)
+        print(f"global hotkey active: {label}")
+        print(f"  runs:  {cmd}")
+        print("  press once to hear the latest answer aloud; press again to stop")
+        print("  remove anytime: cell voice hotkey --off")
+        return
+
+    print(f"Bind this command to a keyboard shortcut in your OS settings ({label}):")
+    print(f"  {cmd}")
 
 
 def voice_setup(args, cfg):
@@ -6494,11 +7078,15 @@ def voice_setup(args, cfg):
                 raise CellError(f"python -m venv failed: {r.stderr.strip()[-300:]}\n"
                                 f"(Debian/Ubuntu: sudo apt install python3-venv)")
         if subprocess.run([str(py), "-c", "import faster_whisper"], capture_output=True).returncode:
-            print("engine  installing faster-whisper (one time, ~150 MB) …")
+            print("engine  installing faster-whisper + edge-tts (one time, ~150 MB) …")
             sys.stdout.flush()
             r = subprocess.run([str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check"] + VOICE_PIP)
             if r.returncode:
                 raise CellError("pip install faster-whisper failed (see above)")
+        elif subprocess.run([str(py), "-c", "import edge_tts"], capture_output=True).returncode:
+            print("tts     installing edge-tts (neural read-aloud) …")
+            sys.stdout.flush()
+            subprocess.run([str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check", "edge-tts"])
         print(f"engine  local faster-whisper via {py}")
         print(f"model   {vc['model']}: checking / downloading …")
         sys.stdout.flush()
@@ -6551,11 +7139,17 @@ def _voice_smoke_test(vc, py: Path):
 def cmd_voice(args, cfg):
     if not args.action:
         if not cfg.get("voice"):
-            print("voice is not set up yet: cell voice setup   (local Whisper, private, no key)")
+            print("voice is not set up yet: cell voice setup   (local Whisper + neural TTS, no key)")
         else:
             vc = voice_cfg(cfg)
             eng = f"local faster-whisper ({vc['model']})" if vc["engine"] == "local" else f"api {vc['api_url']} ({vc['api_model']})"
-            print(f"voice: {eng}, recorder {find_recorder(vc)[1] or 'NONE'}, language {vc['language'] or 'auto'}")
+            hk = _voice_hotkey_label(str(vc.get("hotkey") or VOICE_DEFAULTS["hotkey"]))
+            print(f"voice: {eng}, recorder {find_recorder(vc)[1] or 'NONE'}, language {vc['language'] or 'auto'}, "
+                  f"tts {vc.get('tts_voice') or VOICE_DEFAULTS['tts_voice']}, hotkey {hk}")
+        print("  cell voice speak [TEXT]         read the latest agent answer (or TEXT / --clipboard) aloud")
+        print("  cell voice speak --toggle       play latest answer, or stop if already speaking")
+        print("  cell voice stop                 stop speaking immediately")
+        print("  cell voice hotkey [KEY]         bind global desktop hotkey (default Ctrl+Alt+S; --off removes)")
         print("  cell voice listen               speak; prints the text (stops when you pause)")
         print("  cell voice transcribe FILE…     voice notes -> text")
         print("  cell voice setup [--model M]    install / change engine, model, language")
@@ -6563,6 +7157,22 @@ def cmd_voice(args, cfg):
         return
     if args.action == "setup":
         return voice_setup(args, cfg)
+    if args.action == "speak":
+        res = voice_speak(args, cfg)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        elif getattr(args, "dry_run", False):
+            print(res["text"])
+        return
+    if args.action == "stop":
+        stopped = voice_stop(quiet=args.quiet, notify=bool(getattr(args, "notify", False)))
+        if args.json:
+            print(json.dumps({"stopped": stopped}))
+        elif not args.quiet:
+            print("stopped" if stopped else "nothing was speaking")
+        return
+    if args.action == "hotkey":
+        return voice_hotkey(args, cfg)
     if args.action == "listen":
         text = voice_capture_text(cfg, seconds=args.seconds, language=args.language, quiet=args.quiet)
         print(json.dumps({"text": text}, ensure_ascii=False) if args.json else text)
@@ -14207,17 +14817,26 @@ def build_parser():
     sp.add_argument("--global", dest="global_runtime", metavar="RUNTIME", help="remove the runtime's GLOBAL dir (e.g. ~/.claude)")
     sp.add_argument("-y", "--yes", action="store_true")
 
-    sp = sub.add_parser("voice", help="voice input: setup, listen (speak a prompt), transcribe FILE…",
-                        description="Speak prompts or transcribe voice notes. local engine = faster-whisper in "
-                                    "cell's own venv (private, offline); api engine = any OpenAI-compatible "
-                                    "/audio/transcriptions endpoint (OpenAI, Groq, …) with a key.")
-    sp.add_argument("action", nargs="?", choices=["setup", "listen", "transcribe"])
-    sp.add_argument("files", nargs="*", help="transcribe: audio files (ogg/opus, m4a, mp3, wav, webm, flac, …)")
+    sp = sub.add_parser("voice", help="voice input & read-aloud: speak, stop, hotkey, listen, transcribe, setup",
+                        description="Speak prompts, transcribe voice notes, or read the latest agent answer aloud "
+                                    "(with a global desktop hotkey). local engine = faster-whisper + Edge neural TTS "
+                                    "with offline fallback.")
+    sp.add_argument("action", nargs="?", choices=["setup", "listen", "transcribe", "speak", "stop", "hotkey"])
+    sp.add_argument("files", nargs="*", help="transcribe: audio files; speak: text (omit for latest answer, '-' for stdin); hotkey: e.g. Ctrl+Alt+S")
     sp.add_argument("-s", "--seconds", type=float, help="listen: fixed length instead of stop-on-silence")
-    sp.add_argument("-l", "--language", help="ISO code: en, hi, de, … (default: auto-detect)")
+    sp.add_argument("-l", "--language", help="ISO code: en, lt, de, … (default: auto-detect)")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--copy", action="store_true", help="also copy the text to the clipboard")
     sp.add_argument("-q", "--quiet", action="store_true", help="no status output on stderr")
+    gs = sp.add_argument_group("speak / hotkey options")
+    gs.add_argument("--toggle", action="store_true", help="speak: play latest answer, or stop if already speaking")
+    gs.add_argument("--clipboard", action="store_true", help="speak: read text from the clipboard instead of latest answer")
+    gs.add_argument("--voice", dest="tts_voice", metavar="NAME", help="speak: Edge voice name (e.g. en-US-AvaNeural, lt-LT-OnaNeural)")
+    gs.add_argument("--rate", metavar="PCT", help="speak: speed adjustment (e.g. +10%%, -10%%; default +8%%)")
+    gs.add_argument("--tts-engine", choices=["auto", "edge", "local"], help="speak: auto (default), edge, or local offline")
+    gs.add_argument("--notify", action="store_true", help="show a brief desktop notification when starting/stopping")
+    gs.add_argument("--dry-run", action="store_true", help="speak: print cleaned speech text without playing audio")
+    gs.add_argument("--off", action="store_true", help="hotkey: remove the global hotkey")
     g = sp.add_argument_group("setup options")
     g.add_argument("--engine", choices=["local", "api"])
     g.add_argument("--model", help="local model: tiny, base, small (default), medium, large-v3, turbo")
@@ -14370,6 +14989,16 @@ def rewrite_argv(argv: list) -> list:
         while i < len(argv):
             if argv[i] in RUNTIME_FLAG_OPTS and i + 1 < len(argv) and argv[i + 1].startswith("-"):
                 out.append(f"{argv[i]}={argv[i + 1]}")
+                i += 2
+                continue
+            out.append(argv[i])
+            i += 1
+        argv = out
+    elif argv[0] == "voice":
+        out, i = [], 0
+        while i < len(argv):
+            if argv[i] == "--rate" and i + 1 < len(argv) and argv[i + 1].startswith("-"):
+                out.append(f"--rate={argv[i + 1]}")
                 i += 2
                 continue
             out.append(argv[i])
