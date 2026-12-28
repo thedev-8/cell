@@ -6224,15 +6224,16 @@ VOICE_DEFAULTS = {
     "api_url": "https://api.openai.com/v1",
     "api_model": "whisper-1",
     "api_key_env": "OPENAI_API_KEY",
-    "tts_engine": "auto",         # auto (edge neural -> local fallback) | edge | local
-    "tts_voice": "en-US-AndrewMultilingualNeural",
+    "tts_engine": "auto",         # auto (edge neural -> local piper -> espeak) | edge | piper | local
+    "tts_voice": "en-US-AndrewNeural",
     "tts_voice_lt": "lt-LT-LeonasNeural",
+    "tts_piper_model": "en_US-lessac-medium",
     "tts_rate": "+8%",
     "hotkey": "<Primary><Alt>s",
 }
 VOICE_RATE = 16000
 VOICE_CHUNK = VOICE_RATE // 10 * 2        # 100 ms of s16 mono
-VOICE_PIP = ["faster-whisper", "av<19", "edge-tts"]   # PyAV 19 broke faster-whisper's audio decoding (metadata_errors)
+VOICE_PIP = ["faster-whisper", "av<19", "edge-tts", "piper-tts"]   # PyAV 19 broke faster-whisper's audio decoding (metadata_errors)
 
 VOICE_TTS_DRIVER = r'''
 import asyncio, io, json, signal, subprocess, sys
@@ -6276,9 +6277,12 @@ async def main():
     chunks = a["chunks"]
     voice, rate, cmd = a["voice"], a["rate"], a["player"]
     try:
-        first = await synth_pcm(chunks[0], voice, rate)
+        first = await asyncio.wait_for(synth_pcm(chunks[0], voice, rate), timeout=12.0)
     except Exception as e:
         sys.stderr.write(json.dumps({"fallback": str(e)[:200]}) + "\n")
+        sys.exit(42)
+    if not first:
+        sys.stderr.write(json.dumps({"fallback": "empty audio from Edge TTS"}) + "\n")
         sys.exit(42)
     player = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -6302,6 +6306,54 @@ async def main():
         player.wait()
 
 asyncio.run(main())
+'''
+
+VOICE_PIPER_DRIVER = r'''
+import json, signal, subprocess, sys
+a = json.loads(sys.argv[1])
+try:
+    try:
+        from piper_tts import PiperVoice
+    except ImportError:
+        from piper import PiperVoice
+except ImportError as e:
+    sys.stderr.write(json.dumps({"fallback": f"missing piper: {e}"}) + "\n")
+    sys.exit(42)
+
+player = None
+def _stop(_sig, _frame):
+    if player and player.poll() is None:
+        player.terminate()
+    sys.exit(0)
+for _s in (signal.SIGTERM, signal.SIGINT):
+    try:
+        signal.signal(_s, _stop)
+    except (ValueError, OSError):
+        pass
+
+try:
+    v = PiperVoice.load(a["model"])
+except Exception as e:
+    sys.stderr.write(json.dumps({"fallback": str(e)[:200]}) + "\n")
+    sys.exit(42)
+rate = int(v.config.sample_rate)
+cmd = [tok.replace("{RATE}", str(rate)) for tok in a["player"]]
+player = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for chunk in a["chunks"]:
+        for audio in v.synthesize(chunk):
+            if player.stdin:
+                player.stdin.write(audio.audio_int16_bytes)
+                player.stdin.flush()
+except (BrokenPipeError, OSError):
+    pass
+finally:
+    if player.stdin:
+        try:
+            player.stdin.close()
+        except OSError:
+            pass
+    player.wait()
 '''
 
 WHISPER_DRIVER = r'''
@@ -6353,6 +6405,9 @@ def voice_dir() -> Path:
 def voice_cfg(cfg) -> dict:
     vc = dict(VOICE_DEFAULTS)
     vc.update({k: v for k, v in (cfg.get("voice") or {}).items() if v is not None})
+    # Edge's AndrewMultilingualNeural frequently closes with 1006 before audio; auto-upgrade to AndrewNeural
+    if vc.get("tts_voice") == "en-US-AndrewMultilingualNeural":
+        vc["tts_voice"] = "en-US-AndrewNeural"
     return vc
 
 
@@ -6740,6 +6795,7 @@ def voice_clean_for_speech(text: str, max_chars: int = 12000) -> str:
         ln = re.sub(r"(\*\*|__)(.+?)\1", r"\2", ln)
         ln = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", ln)
         ln = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", ln)
+        ln = ln.replace("→", ", ").replace("·", ", ").replace("—", " - ")
         ln = re.sub(r"\s+", " ", ln).strip()
         if ln:
             lines.append(ln)
@@ -6797,15 +6853,25 @@ def voice_pick_tts_voice(text: str, vc: dict, lang: str = "", explicit_voice: st
     return str(vc.get("tts_voice") or VOICE_DEFAULTS["tts_voice"])
 
 
-def find_player():
-    """Command that plays raw s16le 24 kHz mono PCM from stdin."""
+def find_player(rate: int = 24000):
+    """Command that plays raw s16le mono PCM from stdin at `rate` Hz (pass '{RATE}' for template)."""
+    r = str(rate)
     if which("paplay"):
-        return ["paplay", "--raw", "--format=s16le", "--rate=24000", "--channels=1"]
+        return ["paplay", "--raw", "--format=s16le", f"--rate={r}", "--channels=1"]
     if which("pw-play"):
-        return ["pw-play", "--raw", "--format", "s16", "--rate", "24000", "--channels", "1", "-"]
+        return ["pw-play", "--raw", "--format", "s16", "--rate", r, "--channels", "1", "-"]
     if which("aplay"):
-        return ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1", "-"]
+        return ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", r, "-c", "1", "-"]
     return None
+
+
+def voice_piper_model_path(vc: dict):
+    name = str(vc.get("tts_piper_model") or VOICE_DEFAULTS["tts_piper_model"])
+    p = Path(name).expanduser()
+    if p.is_file():
+        return p
+    cand = voice_dir() / "models" / (name if name.endswith(".onnx") else f"{name}.onnx")
+    return cand if cand.is_file() else None
 
 
 def find_local_tts(lang: str = ""):
@@ -6971,7 +7037,33 @@ def voice_speak(args, cfg) -> dict:
         raise CellError("Edge neural TTS needs cell's voice venv + audio player (paplay/pw-play/aplay).\n"
                         "  install: cell voice setup")
 
-    # Local offline fallback (espeak-ng / espeak / spd-say / macOS say)
+    # Local offline neural fallback: Piper ONNX (natural voice, fast CPU synthesis)
+    piper_model = voice_piper_model_path(vc)
+    player_tpl = find_player("{RATE}")
+    if engine in ("auto", "piper") and py.exists() and piper_model and player_tpl:
+        payload = json.dumps({"chunks": chunks, "model": str(piper_model), "player": player_tpl})
+        proc = subprocess.Popen([str(py), "-", payload], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        _voice_write_pid(proc.pid)
+        try:
+            _, err = proc.communicate(input=VOICE_PIPER_DRIVER)
+        except KeyboardInterrupt:
+            voice_stop(quiet=True)
+            return {"stopped": True, "text": "stopped"}
+        finally:
+            _voice_clear_pid(proc.pid)
+        if proc.returncode == 0 or proc.returncode in (-signal.SIGTERM, -signal.SIGKILL, 143):
+            return {"source": source, "voice": piper_model.stem, "engine": "piper", "chars": len(clean),
+                    "text": f"spoke {len(clean)} chars ({piper_model.stem})"}
+        if engine == "piper":
+            detail = ((err or "").strip().splitlines() or ["Piper playback failed"])[-1]
+            raise CellError(f"Piper speech failed: {detail}")
+        fallback_reason = (err or "").strip() or fallback_reason
+    elif engine == "piper":
+        raise CellError("local Piper neural voice is not installed yet.\n"
+                        "  install: cell voice setup")
+
+    # Last-resort local fallback (espeak-ng / espeak / spd-say / macOS say)
     local_cmd = find_local_tts(lang="lt" if tts_voice == vc.get("tts_voice_lt") else lang)
     if not local_cmd:
         raise CellError("no speech synthesizer available.\n"
@@ -14836,7 +14928,7 @@ def build_parser():
     gs.add_argument("--clipboard", action="store_true", help="speak: read text from the clipboard instead of latest answer")
     gs.add_argument("--voice", dest="tts_voice", metavar="NAME", help="speak: Edge voice name (e.g. en-US-AvaNeural, lt-LT-OnaNeural)")
     gs.add_argument("--rate", metavar="PCT", help="speak: speed adjustment (e.g. +10%%, -10%%; default +8%%)")
-    gs.add_argument("--tts-engine", choices=["auto", "edge", "local"], help="speak: auto (default), edge, or local offline")
+    gs.add_argument("--tts-engine", choices=["auto", "edge", "piper", "local"], help="speak: auto (edge->piper->local), edge, piper, or local")
     gs.add_argument("--notify", action="store_true", help="show a brief desktop notification when starting/stopping")
     gs.add_argument("--dry-run", action="store_true", help="speak: print cleaned speech text without playing audio")
     gs.add_argument("--off", action="store_true", help="hotkey: remove the global hotkey")

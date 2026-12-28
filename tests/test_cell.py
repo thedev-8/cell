@@ -3364,7 +3364,7 @@ class TestVoiceSpeak(FakeHome):
             "| Key | Value |\n| --- | --- |\n| Speed | Fast |\n"
         )
         clean = cell.voice_clean_for_speech(raw)
-        self.assertIn("Done — cell 2.15.0", clean)
+        self.assertIn("Done - cell 2.15.0", clean)
         self.assertIn("Updated cell and", clean)
         self.assertNotIn("file://", clean)
         self.assertNotIn("https://", clean)
@@ -3380,7 +3380,8 @@ class TestVoiceSpeak(FakeHome):
         self.assertTrue(all(len(c) <= 400 for c in chunks[1:]))
 
         vc = dict(cell.VOICE_DEFAULTS)
-        self.assertEqual(cell.voice_pick_tts_voice("Hello world", vc), "en-US-AndrewMultilingualNeural")
+        self.assertEqual(cell.voice_pick_tts_voice("Hello world", vc), "en-US-AndrewNeural")
+        self.assertEqual(cell.voice_cfg({"voice": {"tts_voice": "en-US-AndrewMultilingualNeural"}})["tts_voice"], "en-US-AndrewNeural")
         self.assertEqual(cell.voice_pick_tts_voice("Labas, šiandien graži diena", vc), "lt-LT-LeonasNeural")
         self.assertEqual(cell.voice_pick_tts_voice("Hello", vc, lang="lt"), "lt-LT-LeonasNeural")
         self.assertEqual(cell.voice_pick_tts_voice("Hello", vc, explicit_voice="en-US-AvaNeural"), "en-US-AvaNeural")
@@ -3435,7 +3436,7 @@ class TestVoiceSpeak(FakeHome):
                        clipboard=False, toggle=False, notify=False, dry_run=True, quiet=True, json=False)
         res = cell.voice_speak(ns, self.cfg)
         self.assertEqual(res["text"], "Testing voice output.")
-        self.assertEqual(res["voice"], "en-US-AndrewMultilingualNeural")
+        self.assertEqual(res["voice"], "en-US-AndrewNeural")
 
         # Fallback to local TTS when Edge driver exits with code 42
         fake_py = self.tmp / "fake_py"
@@ -3446,13 +3447,26 @@ class TestVoiceSpeak(FakeHome):
         fake_local.write_text(f"#!/usr/bin/env python3\nimport pathlib, sys\npathlib.Path({str(spoken_log)!r}).write_text(sys.stdin.read())\n")
         fake_local.chmod(0o755)
         self._patch("voice_python", lambda vc: fake_py)
-        self._patch("find_player", lambda: ["true"])
+        self._patch("find_player", lambda rate=24000: ["true"])
         self._patch("find_local_tts", lambda lang="": [str(fake_local)])
         self._patch("voice_notify", lambda *a, **k: None)
 
         res2 = cell.voice_speak(Namespace(**{**vars(ns), "dry_run": False}), self.cfg)
         self.assertEqual(res2["engine"], "local")
         self.assertEqual(spoken_log.read_text(), "Testing voice output.")
+
+        # Piper neural fallback runs before espeak when a .onnx model exists
+        fake_onnx = cell.voice_dir() / "models" / "en_US-lessac-medium.onnx"
+        fake_onnx.parent.mkdir(parents=True, exist_ok=True)
+        fake_onnx.write_bytes(b"fake")
+        fake_py2 = self.tmp / "fake_py2"
+        fake_py2.write_text("#!/usr/bin/env python3\nimport sys\nsrc = sys.stdin.read()\nsys.exit(0 if 'PiperVoice' in src else 42)\n")
+        fake_py2.chmod(0o755)
+        self._patch("voice_python", lambda vc: fake_py2)
+        res_piper = cell.voice_speak(Namespace(**{**vars(ns), "dry_run": False}), self.cfg)
+        self.assertEqual(res_piper["engine"], "piper")
+        self.assertEqual(res_piper["voice"], "en_US-lessac-medium")
+        self._patch("voice_python", lambda vc: fake_py)
 
         # Toggle stops an already-running tracked speaker process cleanly
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
