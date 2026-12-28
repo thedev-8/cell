@@ -6993,8 +6993,11 @@ def voice_speak(args, cfg) -> dict:
 
 
 def _voice_hotkey_label(xfce_key: str) -> str:
-    return (xfce_key.replace("<Primary>", "Ctrl+").replace("<Control>", "Ctrl+")
-            .replace("<Alt>", "Alt+").replace("<Super>", "Super+").replace("<Shift>", "Shift+"))
+    s = (xfce_key.replace("<Primary>", "Ctrl+").replace("<Control>", "Ctrl+")
+         .replace("<Alt>", "Alt+").replace("<Super>", "Super+").replace("<Shift>", "Shift+"))
+    if s and (len(s) == 1 or s[-2] == "+") and s[-1].islower():
+        s = s[:-1] + s[-1].upper()
+    return s
 
 
 def _voice_norm_hotkey(raw: str) -> str:
