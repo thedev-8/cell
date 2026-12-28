@@ -6224,10 +6224,11 @@ VOICE_DEFAULTS = {
     "api_url": "https://api.openai.com/v1",
     "api_model": "whisper-1",
     "api_key_env": "OPENAI_API_KEY",
-    "tts_engine": "auto",         # auto (edge neural -> local piper -> espeak) | edge | piper | local
+    "tts_engine": "auto",         # auto (local piper -> edge neural -> espeak) | piper | edge | local
     "tts_voice": "en-US-AndrewNeural",
     "tts_voice_lt": "lt-LT-LeonasNeural",
     "tts_piper_model": "en_US-lessac-medium",
+    "tts_piper_model_lt": "lt_LT-ingute-medium",
     "tts_rate": "+8%",
     "hotkey": "<Primary><Alt>s",
 }
@@ -6865,13 +6866,18 @@ def find_player(rate: int = 24000):
     return None
 
 
-def voice_piper_model_path(vc: dict):
-    name = str(vc.get("tts_piper_model") or VOICE_DEFAULTS["tts_piper_model"])
+def voice_piper_model_path(vc: dict, is_lt: bool = False):
+    key = "tts_piper_model_lt" if is_lt else "tts_piper_model"
+    name = str(vc.get(key) or VOICE_DEFAULTS[key])
     p = Path(name).expanduser()
     if p.is_file():
         return p
     cand = voice_dir() / "models" / (name if name.endswith(".onnx") else f"{name}.onnx")
-    return cand if cand.is_file() else None
+    if cand.is_file():
+        return cand
+    if is_lt:
+        return voice_piper_model_path(vc, is_lt=False)
+    return None
 
 
 def find_local_tts(lang: str = ""):
@@ -7009,37 +7015,13 @@ def voice_speak(args, cfg) -> dict:
     if not quiet and sys.stderr.isatty():
         sys.stderr.write(f"● speaking ({tts_voice}, {len(clean)} chars) — Ctrl-C or 'cell voice stop' to stop\n")
 
-    used_engine = "edge"
+    is_lt = (tts_voice == (vc.get("tts_voice_lt") or VOICE_DEFAULTS["tts_voice_lt"]))
     py = voice_python(vc)
-    player = find_player()
-    fallback_reason = ""
-    if engine in ("auto", "edge") and py.exists() and player:
-        payload = json.dumps({"chunks": chunks, "voice": tts_voice, "rate": rate, "player": player})
-        proc = subprocess.Popen([str(py), "-", payload], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
-        _voice_write_pid(proc.pid)
-        try:
-            _, err = proc.communicate(input=VOICE_TTS_DRIVER)
-        except KeyboardInterrupt:
-            voice_stop(quiet=True)
-            return {"stopped": True, "text": "stopped"}
-        finally:
-            _voice_clear_pid(proc.pid)
-        if proc.returncode == 0 or proc.returncode in (-signal.SIGTERM, -signal.SIGKILL, 143):
-            return {"source": source, "voice": tts_voice, "engine": used_engine, "chars": len(clean),
-                    "text": f"spoke {len(clean)} chars ({tts_voice})"}
-        if proc.returncode == 42 and engine == "auto":
-            fallback_reason = (err or "").strip()
-        else:
-            detail = ((err or "").strip().splitlines() or ["TTS playback failed"])[-1]
-            raise CellError(f"speech failed: {detail}")
-    elif engine == "edge":
-        raise CellError("Edge neural TTS needs cell's voice venv + audio player (paplay/pw-play/aplay).\n"
-                        "  install: cell voice setup")
-
-    # Local offline neural fallback: Piper ONNX (natural voice, fast CPU synthesis)
-    piper_model = voice_piper_model_path(vc)
     player_tpl = find_player("{RATE}")
+    piper_model = voice_piper_model_path(vc, is_lt=is_lt)
+    fallback_reason = ""
+
+    # 1. Local offline neural voice (Piper ONNX): fast (~1s start), natural, never rate-limited
     if engine in ("auto", "piper") and py.exists() and piper_model and player_tpl:
         payload = json.dumps({"chunks": chunks, "model": str(piper_model), "player": player_tpl})
         proc = subprocess.Popen([str(py), "-", payload], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -7058,13 +7040,39 @@ def voice_speak(args, cfg) -> dict:
         if engine == "piper":
             detail = ((err or "").strip().splitlines() or ["Piper playback failed"])[-1]
             raise CellError(f"Piper speech failed: {detail}")
-        fallback_reason = (err or "").strip() or fallback_reason
+        fallback_reason = (err or "").strip()
     elif engine == "piper":
         raise CellError("local Piper neural voice is not installed yet.\n"
                         "  install: cell voice setup")
 
-    # Last-resort local fallback (espeak-ng / espeak / spd-say / macOS say)
-    local_cmd = find_local_tts(lang="lt" if tts_voice == vc.get("tts_voice_lt") else lang)
+    # 2. Online Edge neural TTS (when Piper isn't installed, or explicitly requested via --tts-engine edge)
+    player = find_player()
+    if engine in ("auto", "edge") and py.exists() and player:
+        payload = json.dumps({"chunks": chunks, "voice": tts_voice, "rate": rate, "player": player})
+        proc = subprocess.Popen([str(py), "-", payload], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        _voice_write_pid(proc.pid)
+        try:
+            _, err = proc.communicate(input=VOICE_TTS_DRIVER)
+        except KeyboardInterrupt:
+            voice_stop(quiet=True)
+            return {"stopped": True, "text": "stopped"}
+        finally:
+            _voice_clear_pid(proc.pid)
+        if proc.returncode == 0 or proc.returncode in (-signal.SIGTERM, -signal.SIGKILL, 143):
+            return {"source": source, "voice": tts_voice, "engine": "edge", "chars": len(clean),
+                    "text": f"spoke {len(clean)} chars ({tts_voice})"}
+        if proc.returncode == 42 and engine == "auto":
+            fallback_reason = (err or "").strip() or fallback_reason
+        else:
+            detail = ((err or "").strip().splitlines() or ["TTS playback failed"])[-1]
+            raise CellError(f"speech failed: {detail}")
+    elif engine == "edge":
+        raise CellError("Edge neural TTS needs cell's voice venv + audio player (paplay/pw-play/aplay).\n"
+                        "  install: cell voice setup")
+
+    # 3. Last-resort local fallback (espeak-ng / espeak / spd-say / macOS say)
+    local_cmd = find_local_tts(lang="lt" if is_lt else lang)
     if not local_cmd:
         raise CellError("no speech synthesizer available.\n"
                         + (f"  online TTS note: {fallback_reason}\n" if fallback_reason else "")
@@ -7240,7 +7248,7 @@ def cmd_voice(args, cfg):
             eng = f"local faster-whisper ({vc['model']})" if vc["engine"] == "local" else f"api {vc['api_url']} ({vc['api_model']})"
             hk = _voice_hotkey_label(str(vc.get("hotkey") or VOICE_DEFAULTS["hotkey"]))
             print(f"voice: {eng}, recorder {find_recorder(vc)[1] or 'NONE'}, language {vc['language'] or 'auto'}, "
-                  f"tts {vc.get('tts_voice') or VOICE_DEFAULTS['tts_voice']}, hotkey {hk}")
+                  f"tts {vc.get('tts_piper_model') or VOICE_DEFAULTS['tts_piper_model']} (local) / {vc.get('tts_voice') or VOICE_DEFAULTS['tts_voice']}, hotkey {hk}")
         print("  cell voice speak [TEXT]         read the latest agent answer (or TEXT / --clipboard) aloud")
         print("  cell voice speak --toggle       play latest answer, or stop if already speaking")
         print("  cell voice stop                 stop speaking immediately")
