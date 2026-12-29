@@ -2108,6 +2108,8 @@ def bridge_answer(key: str, payload: dict, code: int, stdout: str, stderr: str) 
 
 
 def run_bridged_hook(cfg, runtime: str, key: str, payload) -> dict:
+    if os.environ.get("CELL_LEARN_CHILD"):
+        return {}
     runtimes = get_runtimes(cfg)
     rt = runtimes.get(runtime) or {}
     cmd = (cfg.get("hooks") or {}).get(key)
@@ -12127,6 +12129,7 @@ LEARN_MAX_RULES = 25                   # rules every session loads
 LEARN_MAX_PROJECT = 15                 # rules one project loads
 LEARN_MIN_PROMPTS = 3                  # shorter sessions teach nothing
 LEARN_QUIET = 600                      # seconds of silence after which a chat with no end event counts as over
+LEARN_AGY_MODEL = "gemini-4-hydrogen-low"   # fast, cheap model for background rule extraction & merge
 LEARN_GLOBAL_HEADING = "## Learned from past sessions"
 LEARN_PROJECT_HEADING = "## Learned for this project (cell learn)"
 LEARN_PROMPT = """You keep a short list of standing rules for an AI coding assistant, learned from how its user corrects it.
@@ -12587,14 +12590,51 @@ def _learn_env(cfg, name: str, env_dir: Path) -> dict:
     return env
 
 
+def _learn_is_agy(cfg, name: str) -> bool:
+    bp = (cfg.get("blueprints") or {}).get(name) or {}
+    rt = get_runtimes(cfg).get(bp.get("runtime")) or {}
+    return bp.get("runtime") == "antigravity" or rt.get("binary") == "agy"
+
+
 def _learn_ask(cfg, name: str, env_dir: Path, prompt: str, timeout: int = 300) -> dict:
-    """One headless claude call (sonnet; no tools, no hooks, nothing saved) -> its JSON answer."""
-    rt = get_runtimes(cfg).get((cfg["blueprints"].get(name) or {}).get("runtime")) or DEFAULT_RUNTIMES["claude"]
+    """One headless call (no tools, no hooks) via claude or antigravity -> its JSON answer."""
+    bp = (cfg.get("blueprints") or {}).get(name) or {}
+    rt = get_runtimes(cfg).get(bp.get("runtime")) or DEFAULT_RUNTIMES["claude"]
+    learn_dir().mkdir(parents=True, exist_ok=True)
+    if _learn_is_agy(cfg, name):
+        binary = which(rt.get("binary") or "agy")
+        if not binary:
+            raise CellError("agy is not in PATH")
+        model = str((cfg.get("learn") or {}).get("model") or LEARN_AGY_MODEL)
+        safe_prompt = prompt[:95000]
+        cmd = [binary, "-p", safe_prompt, "--model", model, "--output-format", "json",
+               "--disable-slash-commands", "--print-timeout", f"{int(timeout)}s",
+               "--settings", json.dumps({"permissions": {"deny": ["*"]}})]
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               env=_learn_env(cfg, name, env_dir), cwd=str(learn_dir()), timeout=timeout + 15)
+            outer = json.loads(r.stdout) if r.stdout.strip() else {}
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            raise CellError(f"the agy call failed: {e}")
+        result = outer.get("response") if isinstance(outer, dict) else None
+        failed = (isinstance(outer, dict) and outer.get("status") not in (None, "SUCCESS")) or r.returncode != 0
+        if not isinstance(result, str) or not result.strip() or failed:
+            why = result if isinstance(result, str) and result.strip() else (r.stderr or r.stdout or "").strip()
+            raise CellError(f"agy gave no usable answer (exit {r.returncode}): {why[:200]}")
+        m = re.search(r"\{.*\}", result, re.S)
+        try:
+            data = json.loads(m.group(0)) if m else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise CellError("agy's answer was not the JSON that was asked for")
+        return data
+
     binary = which(rt.get("binary") or "claude")
     if not binary:
         raise CellError("claude is not in PATH")
-    learn_dir().mkdir(parents=True, exist_ok=True)
-    cmd = [binary, "-p", "--model", "sonnet", "--output-format", "json", "--no-session-persistence",
+    model = str((cfg.get("learn") or {}).get("model") or "sonnet")
+    cmd = [binary, "-p", "--model", model, "--output-format", "json", "--no-session-persistence",
            "--tools", "", "--settings", json.dumps({"disableAllHooks": True})]
     try:
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=_learn_env(cfg, name, env_dir),
@@ -12653,16 +12693,16 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "", 
     persona_text = _LEARN_BLOCK_RE.sub("", persona.read_text(encoding="utf-8"))[:6000]
     prompt = LEARN_PROMPT.format(persona=persona_text.strip() or "(none)", dialog=dialog,
                                  rules="\n".join(f"- {r['text']}" for r in everywhere + local) or "(none)")
+    pref = str((cfg.get("learn") or {}).get("blueprint") or "").strip()
     try:
-        asker = (name, env_dir) if form == "claude" else _learn_call_target(cfg, state, root)
+        asker = _learn_call_target(cfg, state, root) if (pref or form != "claude") else (name, env_dir)
     except CellError:
-        learn_log(f"skip {sid[:8]}: a chat of '{name}' is analysed by claude, without tools, and no claude "
-                  f"blueprint with a persona has an env dir yet (start one once, e.g. cell max)")
+        learn_log(f"skip {sid[:8]}: no learner blueprint ready (set one with: cell learn use agy)")
         return []
     try:
         found = _learn_ask(cfg, asker[0], asker[1], prompt).get("rules", [])
     except CellError as e:
-        learn_log(f"claude call failed for {sid[:8]} ({transcript.name}): {e}")
+        learn_log(f"{asker[0]} call failed for {sid[:8]} ({transcript.name}): {e}")
         return []
 
     def norm(x):
@@ -12747,19 +12787,46 @@ def learn_notices(cfg):
 
 
 def _learn_call_target(cfg, state, start=None) -> tuple:
-    """(blueprint, env dir) for a claude call made outside a claude session:
-    a claude env in this project (start, else the current folder), else the
-    one learning used last."""
+    """(blueprint, env dir) for a headless learn call:
+    1. [learn] blueprint if configured (e.g. 'agy'),
+    2. a claude env in this project (or last_env),
+    3. any antigravity blueprint as automatic fallback."""
     runtimes = get_runtimes(cfg)
+    root = project_root(Path(start) if start else Path.cwd())
+    insts = find_instances(root, runtimes)
+
+    pref = str((cfg.get("learn") or {}).get("blueprint") or "").strip()
+    if pref and pref in cfg.get("blueprints", {}):
+        for inst in insts:
+            if inst["name"] == pref:
+                return pref, inst["path"]
+        last = state.get("last_env") or {}
+        if last.get("name") == pref and Path(str(last.get("env_dir", ""))).is_dir():
+            return pref, Path(last["env_dir"])
+        if _learn_is_agy(cfg, pref):
+            return pref, learn_dir()
+        raise CellError(f"configured learner '{pref}' has no env dir yet: run 'cell {pref}' once in a project folder")
+
     learners = {n for n, bp in cfg["blueprints"].items()
                 if (runtimes.get(bp.get("runtime")) or {}).get("config") == "claude" and bp.get("persona")}
-    for inst in find_instances(project_root(Path(start) if start else Path.cwd()), runtimes):
+    for inst in insts:
         if inst["name"] in learners:
             return inst["name"], inst["path"]
     last = state.get("last_env") or {}
     if last.get("name") in learners and Path(str(last.get("env_dir", ""))).is_dir():
         return last["name"], Path(last["env_dir"])
-    raise CellError("run it in a project folder where you use cell, for example: cd ~/work/PROJECT && cell learn merge")
+
+    agy_bps = sorted(
+        (n for n, bp in cfg.get("blueprints", {}).items() if _learn_is_agy(cfg, n)),
+        key=lambda n: (not bool((cfg["blueprints"][n] or {}).get("persona")), n),
+    )
+    if agy_bps:
+        pick = agy_bps[0]
+        for inst in insts:
+            if inst["name"] == pick:
+                return pick, inst["path"]
+        return pick, learn_dir()
+    raise CellError("run it in a project folder where you use cell, or pick a learner: cell learn use agy")
 
 
 def learn_merge(args, cfg, state):
@@ -12770,8 +12837,9 @@ def learn_merge(args, cfg, state):
         print("fewer than 4 rules: nothing worth merging")
         return
     name, env_dir = _learn_call_target(cfg, state)
+    model = str((cfg.get("learn") or {}).get("model") or (LEARN_AGY_MODEL if _learn_is_agy(cfg, name) else "sonnet"))
+    print(f"asking {name} ({model}) to merge {len(idx)} rules …", flush=True)
     listing = "\n".join(f"{k}. {rules[i]['text']}" for k, i in enumerate(idx, 1))
-    print(f"asking claude ({name}, sonnet) to merge {len(idx)} rules …", flush=True)
     out = _learn_ask(cfg, name, env_dir, LEARN_MERGE_PROMPT.format(rules=listing)).get("rules")
     num = lambda k: idx[k - 1] + 1               # proposal number -> number in `cell learn`
     merged, used = [], []
@@ -12959,6 +13027,41 @@ def cmd_learn(args, cfg):
         new = learn_from_session(cfg, inst["path"], s["path"], str(cwd), s["id"] if s["layout"] == "cli" else "")
         print("\n".join(f"  + {t}" for t in new) if new else "nothing new learned (details: cell learn log)")
         return
+    if action == "use":
+        target = (args.target or "").strip()
+        if not target:
+            cur = (cfg.get("learn") or {}).get("blueprint") or "auto"
+            mod = (cfg.get("learn") or {}).get("model") or "default"
+            print(f"learner: {cur} (model: {mod})")
+            print("  change: cell learn use agy   |   cell learn use max   |   cell learn use auto")
+            return
+        if target.lower() == "auto":
+            lc = dict(cfg.get("learn") or {})
+            lc.pop("blueprint", None)
+            lc.pop("model", None)
+            if lc:
+                cfg["learn"] = lc
+            else:
+                cfg.pop("learn", None)
+            save_config(cfg)
+            print("learner: auto (prefers current runtime, falls back to antigravity)")
+            return
+        bp_name = resolve_blueprint(cfg, target)
+        bp = cfg["blueprints"][bp_name]
+        rt = get_runtimes(cfg).get(bp.get("runtime")) or {}
+        if not (_learn_is_agy(cfg, bp_name) or rt.get("config") == "claude"):
+            raise CellError(f"blueprint '{bp_name}' ({bp.get('runtime')}) cannot be used as learner (supported: antigravity, claude)")
+        lc = dict(cfg.get("learn") or {})
+        lc["blueprint"] = bp_name
+        if args.more:
+            lc["model"] = args.more[0]
+        else:
+            lc.pop("model", None)
+        cfg["learn"] = lc
+        save_config(cfg)
+        mod = lc.get("model") or (LEARN_AGY_MODEL if _learn_is_agy(cfg, bp_name) else "sonnet")
+        print(f"learner: {bp_name} ({bp.get('runtime')}, model {mod})")
+        return
     if action == "log":
         p = learn_dir() / "learn.log"
         print("\n".join(p.read_text(encoding="utf-8").splitlines()[-40:]) if p.exists() else "no log yet")
@@ -13013,7 +13116,9 @@ def _learn_edit(action, args, cfg, state):
 
 def _learn_list(cfg, state):
     on = str(cfg["hooks"].get("session_end", "")).endswith("learn hook")
-    print(f"learning: {'on' if on else 'off'}" + ("" if on else "   (turn on: cell learn on)"))
+    pref = (cfg.get("learn") or {}).get("blueprint")
+    via = f" · learner: {pref}" if pref else ""
+    print(f"learning: {'on' if on else 'off'}{via}" + ("" if on else "   (turn on: cell learn on)"))
     if on and state.get("chats"):
         print(f"{len(state['chats'])} chat(s) waiting: read once quiet for {LEARN_QUIET // 60} minutes, at the next "
               f"'cell run'   (the one in this folder, now: cell learn now)")
@@ -15164,10 +15269,10 @@ def build_parser():
                                     "project's CLAUDE.local.md, kept out of git). An antigravity chat is read "
                                     "the same way once it has been quiet for 10 minutes.")
     sp.add_argument("action", nargs="?",
-                    choices=["list", "on", "off", "now", "add", "remove", "move", "merge", "log", "hook", "run"],
-                    help="list (default) | on | off | now [NAME] | add \"RULE\" | remove N… | "
+                    choices=["list", "on", "off", "now", "use", "add", "remove", "move", "merge", "log", "hook", "run"],
+                    help="list (default) | on | off | use NAME|auto | now [NAME] | add \"RULE\" | remove N… | "
                          "move N [global|FOLDER] | merge [-y] | log")
-    sp.add_argument("target", nargs="?", help="now: blueprint; add: the rule; remove/move: rule number(s)")
+    sp.add_argument("target", nargs="?", help="use: blueprint (agy, max, auto); now: blueprint; add: the rule; remove/move: rule number(s)")
     sp.add_argument("more", nargs="*", help=argparse.SUPPRESS)
     sp.add_argument("-y", "--yes", action="store_true", help="merge: apply without a question")
     sp.add_argument("--env-dir", help=argparse.SUPPRESS)

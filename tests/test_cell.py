@@ -3551,4 +3551,55 @@ class TestVoiceSpeak(FakeHome):
         cell.write_instance(plan, cfg2, proj)
         self.assertIn("cell voice speak", (self.home / ".gemini" / "config" / "plugins" / "cell" / "skills" / "voice" / "SKILL.md").read_text())
 
+    def test_learn_can_use_antigravity_and_guards_recursion(self):
+        fake_agy = self.tmp / "bin" / "agy"
+        seen_args = self.tmp / "agy_learn_args.json"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            f"pathlib.Path({str(seen_args)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'child': os.environ.get('CELL_LEARN_CHILD')}}))\n"
+            "out = {'rules': [{'rule': 'Always verify builds after editing.', 'evidence': 'always verify builds please', 'scope': 'global'}]}\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': '```json\\n' + json.dumps(out) + '\\n```'}))\n"
+        )
+        fake_agy.chmod(0o755)
+
+        cfg = cell.load_config()
+        cfg["blueprints"]["agy"] = {"runtime": "antigravity", "provider": "google", "auth": "login", "persona": str(self.persona)}
+        cell.save_config(cfg)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cell.cmd_learn(Namespace(action="use", target="agy", more=[], yes=False, env_dir=None, project=None, session=None),
+                           cell.load_config())
+        cfg2 = cell.load_config()
+        self.assertEqual(cfg2["learn"]["blueprint"], "agy")
+
+        # Analyse an agy transcript using agy itself (no claude called, tools denied via --settings)
+        proj = self.home / "work" / "proj_agy"
+        env = proj / ".antigravity-env-agy"
+        env.mkdir(parents=True)
+        (env / ".cell.toml").write_text('name = "agy"\nruntime = "antigravity"\n')
+        tlog = self.tmp / "transcript.jsonl"
+        tlog.write_text(
+            jl({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nfirst prompt\n</USER_REQUEST>"})
+            + jl({"type": "PLANNER_RESPONSE", "content": "ok"})
+            + jl({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nsecond prompt\n</USER_REQUEST>"})
+            + jl({"type": "PLANNER_RESPONSE", "content": "ok"})
+            + jl({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nalways verify builds please\n</USER_REQUEST>"})
+            + jl({"type": "PLANNER_RESPONSE", "content": "sure"})
+        )
+        new = cell.learn_from_session(cfg2, env, tlog, str(proj), sid="agy12345")
+        self.assertEqual(new, ["Always verify builds after editing."])
+        call_info = json.loads(seen_args.read_text())
+        self.assertEqual(call_info["child"], "1")
+        self.assertIn("--disable-slash-commands", call_info["argv"])
+        self.assertIn('{"permissions": {"deny": ["*"]}}', call_info["argv"])
+        self.assertIn(cell.LEARN_AGY_MODEL, call_info["argv"])
+
+        # CELL_LEARN_CHILD prevents recursive hook execution
+        os.environ["CELL_LEARN_CHILD"] = "1"
+        try:
+            self.assertEqual(cell.run_bridged_hook(cfg2, "antigravity", "stop", {"cwd": str(proj)}), {})
+        finally:
+            os.environ.pop("CELL_LEARN_CHILD", None)
+
+
 
