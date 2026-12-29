@@ -12697,7 +12697,8 @@ def learn_from_session(cfg, env_dir: Path, transcript: Path, project: str = "", 
     try:
         asker = _learn_call_target(cfg, state, root) if (pref or form != "claude") else (name, env_dir)
     except CellError:
-        learn_log(f"skip {sid[:8]}: no learner blueprint ready (set one with: cell learn use agy)")
+        learn_log(f"skip {sid[:8]}: a chat of '{name}' is analysed by claude, without tools, and no claude "
+                  f"blueprint with a persona has an env dir yet (start one once, e.g. cell max, or switch: cell learn use agy)")
         return []
     try:
         found = _learn_ask(cfg, asker[0], asker[1], prompt).get("rules", [])
@@ -12815,17 +12816,6 @@ def _learn_call_target(cfg, state, start=None) -> tuple:
     last = state.get("last_env") or {}
     if last.get("name") in learners and Path(str(last.get("env_dir", ""))).is_dir():
         return last["name"], Path(last["env_dir"])
-
-    agy_bps = sorted(
-        (n for n, bp in cfg.get("blueprints", {}).items() if _learn_is_agy(cfg, n)),
-        key=lambda n: (not bool((cfg["blueprints"][n] or {}).get("persona")), n),
-    )
-    if agy_bps:
-        pick = agy_bps[0]
-        for inst in insts:
-            if inst["name"] == pick:
-                return pick, inst["path"]
-        return pick, learn_dir()
     raise CellError("run it in a project folder where you use cell, or pick a learner: cell learn use agy")
 
 
