@@ -37,6 +37,8 @@ import difflib
 import getpass
 import hashlib
 import glob
+import http.client
+import http.server
 import io
 import ipaddress
 import json
@@ -66,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.17.0"
-WHATS_NEW = "Per-blueprint model harnesses (cell harness / --harness local): tailored instructions, real-time AST edit checks, and 1-shot test + dead-code Stop gate for local models (qwen) while frontier blueprints (max, agy) stay untouched"
+VERSION = "2.18.0"
+WHATS_NEW = "Local-model anti-stall guard (harness 'local'): early 55% auto-compact, output/effort caps, automatic SSE thinking-stall watchdog proxy with self-healing retries, and --step-timeout in cell loop (frontier blueprints stay untouched)"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -581,6 +583,7 @@ LOCAL_HARNESS_ADDENDUM = """\
 ## Local-Model Working Discipline (harness: local)
 - **Protect your context window:** Use `Read`, `Grep`, and `Glob` tools instead of `Bash` (`sed`, `cat`, `grep`, `head`) so raw stdout does not bloat context.
 - **Keep multi-step work in `.cell-task.md`:** Before editing 2+ files, create or update `.cell-task.md` with small `- [ ]` steps and check them off as you verify each one. If context passes ~55–60%, finish the current step, update `.cell-task.md`, and suggest `/clear` or `cell loop`.
+- **Keep reasoning tight:** Think briefly, then make one small verified tool call at a time; never loop in private thinking trying to plan an entire multi-file rewrite in one turn.
 - **No dead code or unbuilt claims:** Every function, method, and class you add must be wired into a real caller or test. Never document a feature in README as working unless the live code path actually calls it.
 - **New code requires new tests:** Running only pre-existing tests does NOT verify new code. Every new module or package must ship with its own unit tests (covering boundary/date/time math, error/retry/429 paths, and shutdown/cleanup), run directly by name (`pytest tests/test_<new>.py` or `python3 -m unittest ...`) and passing fresh after your last edit.
 - **Mandatory self-review before saying done:** Re-read every file you created or modified once checking specifically for: (1) `while True` loops missing a sleep/backoff on the fallthrough path or on rate-limit errors, (2) date/time/timezone math edge cases, (3) background threads/sockets/sessions leaked without a stop signal or `close()`, (4) mismatched User-Agent/TLS/headers across HTTP and WebSocket clients, and (5) dead/uncalled methods.
@@ -592,12 +595,24 @@ DEFAULT_HARNESSES = {
         "addendum": "",
         "after_edit": False,
         "on_stop": False,
+        "env": {},
+        "stall_guard": False,
     },
     "local": {
-        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — context discipline, AST edit checks, and 1-shot test + dead-code Stop gate",
+        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — early auto-compact, thinking-stall watchdog proxy with auto-retry, AST edit checks, and 1-shot test + dead-code Stop gate",
         "addendum": LOCAL_HARNESS_ADDENDUM,
         "after_edit": True,
         "on_stop": True,
+        "env": {
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "55",
+            "CLAUDE_CODE_EFFORT_LEVEL": "high",
+            "MAX_THINKING_TOKENS": "4096",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384",
+        },
+        "stall_guard": True,
+        "stall_max_thinking_chars": 16000,   # ~4,000 thinking tokens
+        "stall_max_thinking_secs": 150,      # 2.5 min inside a single thinking block
+        "stall_max_retries": 2,              # retry #1: lower effort + nudge; retry #2: disable thinking
     },
 }
 
@@ -1399,6 +1414,7 @@ def build_plan(cfg, name, cwd, api_key_flag=None):
         "process_env": {},      # env exported only at launch (secrets live here)
         "key_args": [],         # arguments a runtime needs before it uses an API key
         "drop_env": [],         # ambient vars removed from the child env
+        "stall_guard_upstream": "",  # local Anthropic-compatible upstream guarded by ThinkingGuardProxy
         "warnings": [],
         "fatal": "",            # set when this blueprint cannot work at all
     }
@@ -1417,6 +1433,10 @@ def build_plan(cfg, name, cwd, api_key_flag=None):
                                                   auth=prov.get("auth", "token"))
                 if ctx_tokens:
                     plan["settings_env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(ctx_tokens)
+            for k, v in (harness_spec.get("env") or {}).items():
+                plan["settings_env"].setdefault(str(k), str(v))
+            if harness_spec.get("stall_guard") and _is_local_url(prov.get("base_url") or ""):
+                plan["stall_guard_upstream"] = prov["base_url"]
             if prov.get("auth", "token") == "api-key":
                 plan["drop_env"] += ["ANTHROPIC_AUTH_TOKEN"]
                 if key:
@@ -3949,6 +3969,11 @@ def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
             parts.append("AST edit check")
         if hspec.get("on_stop"):
             parts.append("test + dead-code Stop gate")
+        if plan.get("stall_guard_upstream"):
+            mc = int(hspec.get("stall_max_thinking_chars") or 16000)
+            ms = int(hspec.get("stall_max_thinking_secs") or 150)
+            mr = int(hspec.get("stall_max_retries") or 2)
+            parts.append(f"thinking-stall guard (~{mc // 4} tok / {ms}s, auto-retry x{mr})")
         print(f"harness      {plan['harness']}" + (f"  ({', '.join(parts)})" if parts else ""))
     if plan["persona"]:
         copy = project_persona_file(env_dir.parent, rt, plan["name"])
@@ -4086,18 +4111,21 @@ def cmd_run(args, cfg):
         history_snapshot()                    # edits since the last run become one undoable change
     sys.stdout.flush()
     sys.stderr.flush()
-    if chain and asked:                   # one-shot: cell asks the fallback by itself
-        return run_one_shot_chain(cfg, cwd, plan, cmd, env, chain, asked, passed)
-    if chain and plan["rt"].get("config") == "claude" and tty() and interactive:
-        started = time.time()
-        code = run_and_wait(cmd, env)     # cell stays behind the session, to offer the fallback after it
-        said = session_hit_limit(plan, started)
-        if said and confirm(f"\n'{name}' stopped on a rate limit: {said}\n"
-                            f"Carry on in this folder with '{chain[0]}'? It gets the end of this conversation."):
-            return cmd_switch(argparse.Namespace(name=chain[0], source=name, show=False, reason="on a rate limit",
-                                                 tried=[name] + list(getattr(args, "tried", None) or [])), cfg)
-        return code
-    exec_runtime(cmd, env)
+    with _stall_guard_context(plan, cmd) as run_cmd:
+        if chain and asked:                   # one-shot: cell asks the fallback by itself
+            return run_one_shot_chain(cfg, cwd, plan, run_cmd, env, chain, asked, passed)
+        if chain and plan["rt"].get("config") == "claude" and tty() and interactive:
+            started = time.time()
+            code = run_and_wait(run_cmd, env)     # cell stays behind the session, to offer the fallback after it
+            said = session_hit_limit(plan, started)
+            if said and confirm(f"\n'{name}' stopped on a rate limit: {said}\n"
+                                f"Carry on in this folder with '{chain[0]}'? It gets the end of this conversation."):
+                return cmd_switch(argparse.Namespace(name=chain[0], source=name, show=False, reason="on a rate limit",
+                                                     tried=[name] + list(getattr(args, "tried", None) or [])), cfg)
+            return code
+        if plan.get("stall_guard_upstream"):
+            return run_and_wait(run_cmd, env)
+        exec_runtime(run_cmd, env)
 
 
 # --------------------------------------------------------------------------
@@ -4296,9 +4324,10 @@ def run_one_shot_chain(cfg, cwd: Path, plan, cmd, env, chain: list, prompt: str,
         name, cmd, env = nxt
 
 
-def run_and_wait(cmd, env) -> int:
+def run_and_wait(cmd, env, timeout: float = 0.0) -> int:
     """Run the runtime as a child that owns the terminal, and wait for it. Ctrl-C reaches the
-    runtime only; a signal that ends cell is passed on to it."""
+    runtime only; a signal that ends cell is passed on to it. If `timeout` > 0, terminates the
+    child after `timeout` seconds and returns 124."""
     path = which(cmd[0])
     try:
         p = subprocess.Popen([path or cmd[0]] + list(cmd[1:]), env=env)
@@ -4311,10 +4340,27 @@ def run_and_wait(cmd, env) -> int:
         if sig is not None:
             with contextlib.suppress(ValueError, OSError):
                 saved[sig] = signal.signal(sig, handler)
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
     try:
         while True:
             try:
-                return p.wait()
+                if deadline is None:
+                    return p.wait()
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    with contextlib.suppress(OSError):
+                        p.terminate()
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            p.kill()
+                        with contextlib.suppress(OSError):
+                            p.wait(timeout=5)
+                    return 124
+                return p.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                continue
             except KeyboardInterrupt:
                 continue
     finally:
@@ -5343,6 +5389,481 @@ def _harness_cache_dir() -> Path:
     return d
 
 
+# --------------------------------------------------------------------------
+# Local-model thinking-stall watchdog proxy (harness: local)
+# Transparent loopback relay between Claude Code and a local Anthropic-API
+# server (Strata/Ollama). Never interrupts text or tool_use generation; ONLY
+# cuts off runaway or repetitive `thinking_delta` blocks, closes upstream so
+# GPU work stops immediately, returns SSE `overloaded_error` so Claude Code
+# auto-retries, and lowers effort / disables thinking on retry.
+# --------------------------------------------------------------------------
+
+_HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+    "accept-encoding",
+}
+
+
+def _has_thinking_loop(text: str, min_chars: int = 1800) -> bool:
+    """Detect verbatim or clause-level looping inside a single thinking block."""
+    if not text or len(text) < min_chars:
+        return False
+    tail = re.sub(r"\s+", " ", text[-3200:]).strip()
+    if len(tail) >= 120:
+        probe = tail[-110:-20]
+        if len(probe) >= 70 and tail.count(probe) >= 4:
+            return True
+    counts: dict = {}
+    for clause in re.split(r"[.!?\n]+", tail):
+        c = clause.strip().lower()
+        if len(c) < 45:
+            continue
+        n = counts.get(c, 0) + 1
+        if n >= 4:
+            return True
+        counts[c] = n
+    return False
+
+
+def _request_fingerprint(body_obj: dict) -> str:
+    """Stable hash for a turn so an automatic retry matches the stalled request."""
+    msgs = body_obj.get("messages")
+    tail = msgs[-2:] if isinstance(msgs, list) else []
+    sig = {
+        "model": body_obj.get("model") or "",
+        "n": len(msgs) if isinstance(msgs, list) else 0,
+        "tail": tail,
+    }
+    raw = json.dumps(sig, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _append_user_nudge(messages: list, nudge: str):
+    """Append a concise nudge to the last user message (preserves prefix KV cache)."""
+    if not isinstance(messages, list):
+        return
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, str):
+                msg["content"] = f"{content}\n\n{nudge}"
+            elif isinstance(content, list):
+                msg["content"] = list(content) + [{"type": "text", "text": nudge}]
+            return
+
+
+def _rewrite_retry_body(body_obj: dict, attempt: int) -> bytes:
+    """Adjust effort / thinking on an automatic post-stall retry (in-flight only)."""
+    obj = json.loads(json.dumps(body_obj))
+    oc = dict(obj.get("output_config") or {}) if isinstance(obj.get("output_config"), dict) else {}
+    if attempt == 1:
+        oc["effort"] = "medium"
+        obj["output_config"] = oc
+        if isinstance(obj.get("thinking"), dict) and obj["thinking"].get("type") == "enabled":
+            t = dict(obj["thinking"])
+            t["budget_tokens"] = min(int(t.get("budget_tokens") or 2048), 2048)
+            obj["thinking"] = t
+        _append_user_nudge(
+            obj.get("messages"),
+            "[Thinking budget reached — stop deliberating and emit the next single small tool call or concise answer immediately.]",
+        )
+    else:
+        obj["thinking"] = {"type": "disabled"}
+        oc["effort"] = "low"
+        obj["output_config"] = oc
+        _append_user_nudge(
+            obj.get("messages"),
+            "[Thinking disabled for this retry — emit the next tool call or concise answer immediately.]",
+        )
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _read_chunked_body(rfile) -> bytes:
+    out = bytearray()
+    while True:
+        line = rfile.readline()
+        if not line:
+            break
+        size_hex = line.split(b";", 1)[0].strip()
+        if not size_hex:
+            continue
+        size = int(size_hex, 16)
+        if size == 0:
+            while True:
+                trailer = rfile.readline()
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        out.extend(rfile.read(size))
+        rfile.readline()
+    return bytes(out)
+
+
+def _log_stall_guard_event(record: dict):
+    """Append a non-secret stall-recovery event to ~/.cache/cell/harness/stall-guard.log."""
+    with contextlib.suppress(OSError):
+        lf = _harness_cache_dir() / "stall-guard.log"
+        with open(lf, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+class _GuardHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class ThinkingGuardProxy:
+    """Loopback Anthropic-API relay that breaks runaway thinking loops and triggers clean retries."""
+
+    def __init__(self, upstream: str, *, max_thinking_chars: int = 16000,
+                 max_thinking_secs: float = 150.0, max_retries: int = 2,
+                 retry_ttl: float = 300.0):
+        if not _is_local_url(upstream):
+            raise CellError(f"stall guard refuses non-local upstream URL: {upstream}")
+        parsed = urllib.parse.urlsplit(upstream.rstrip("/"))
+        self.upstream = upstream.rstrip("/")
+        self.scheme = parsed.scheme or "http"
+        self.host = parsed.hostname or "127.0.0.1"
+        self.upstream_port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.max_thinking_chars = int(max_thinking_chars)
+        self.max_thinking_secs = float(max_thinking_secs)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_ttl = float(retry_ttl)
+        self._lock = threading.Lock()
+        self._retries: dict = {}
+        self.events: list = []
+        self._stop_event = threading.Event()
+        self._server = _GuardHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self.port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._serve, name="cell-thinking-guard", daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        with contextlib.suppress(OSError):
+            self._server.serve_forever(poll_interval=0.2)
+
+    def close(self):
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        with contextlib.suppress(OSError):
+            self._server.shutdown()
+        with contextlib.suppress(OSError):
+            self._server.server_close()
+        self._thread.join(timeout=3)
+
+    def _get_attempt(self, fp: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            stale = [k for k, (_, ts) in self._retries.items() if now - ts > self.retry_ttl]
+            for k in stale:
+                self._retries.pop(k, None)
+            entry = self._retries.get(fp)
+            return entry[0] if entry else 0
+
+    def _record_stall(self, fp: str, attempt: int, reason: str, chars: int, elapsed: float):
+        nxt = attempt + 1
+        rec = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "fp": fp,
+            "attempt": nxt,
+            "max_retries": self.max_retries,
+            "reason": reason,
+            "thinking_chars": chars,
+            "elapsed_s": round(elapsed, 1),
+        }
+        with self._lock:
+            self._retries[fp] = (nxt, time.monotonic())
+            self.events.append(rec)
+        _log_stall_guard_event(rec)
+
+    def _clear_retry(self, fp: str):
+        if not fp:
+            return
+        with self._lock:
+            self._retries.pop(fp, None)
+
+    def _make_handler(self):
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                self._forward("GET")
+
+            def do_POST(self):
+                self._forward("POST")
+
+            def do_PUT(self):
+                self._forward("PUT")
+
+            def do_DELETE(self):
+                self._forward("DELETE")
+
+            def do_OPTIONS(self):
+                self._forward("OPTIONS")
+
+            def do_HEAD(self):
+                self._forward("HEAD")
+
+            def _read_req_body(self) -> bytes:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    return _read_chunked_body(self.rfile)
+                cl = int(self.headers.get("Content-Length") or 0)
+                return self.rfile.read(cl) if cl > 0 else b""
+
+            def _write_chunk(self, data: bytes):
+                if not data:
+                    return
+                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+
+            def _forward(self, method: str):
+                raw_body = self._read_req_body()
+                path_only = urllib.parse.urlsplit(self.path).path.rstrip("/")
+                is_messages = (method == "POST" and path_only.endswith("/messages"))
+                fp = ""
+                attempt = 0
+                send_body = raw_body
+                if is_messages and raw_body:
+                    try:
+                        body_obj = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        body_obj = None
+                    if isinstance(body_obj, dict):
+                        fp = _request_fingerprint(body_obj)
+                        attempt = proxy._get_attempt(fp)
+                        if attempt > 0:
+                            send_body = _rewrite_retry_body(body_obj, attempt)
+
+                fwd_headers = {}
+                for k, v in self.headers.items():
+                    if k.lower() in _HOP_BY_HOP:
+                        continue
+                    fwd_headers[k] = v
+                fwd_headers["Connection"] = "close"
+                if send_body or method in ("POST", "PUT"):
+                    fwd_headers["Content-Length"] = str(len(send_body))
+
+                target_path = f"{proxy.base_path}{self.path}" if proxy.base_path else self.path
+                conn_cls = http.client.HTTPSConnection if proxy.scheme == "https" else http.client.HTTPConnection
+                conn = conn_cls(proxy.host, proxy.upstream_port, timeout=600)
+                resp = None
+                try:
+                    conn.request(method, target_path, body=send_body if (send_body or method in ("POST", "PUT")) else None,
+                                 headers=fwd_headers)
+                    resp = conn.getresponse()
+                    ctype = (resp.getheader("Content-Type") or "").lower()
+                    is_sse = (is_messages and resp.status == 200 and "text/event-stream" in ctype)
+                    if not is_sse:
+                        payload = resp.read()
+                        self.send_response(resp.status, resp.reason)
+                        for k, v in resp.getheaders():
+                            if k.lower() in _HOP_BY_HOP:
+                                continue
+                            self.send_header(k, v)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        if method != "HEAD" and payload:
+                            self.wfile.write(payload)
+                            self.wfile.flush()
+                        if fp and resp.status == 200:
+                            proxy._clear_retry(fp)
+                        return
+
+                    # Streaming SSE passthrough with thinking-only stall guard
+                    self.send_response(resp.status, resp.reason)
+                    for k, v in resp.getheaders():
+                        if k.lower() in _HOP_BY_HOP:
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    in_thinking = False
+                    saw_output = False
+                    thinking_started = None
+                    thinking_chars = 0
+                    thinking_buf = ""
+                    frame = bytearray()
+                    stalled_reason = ""
+                    can_retry = bool(fp) and attempt < proxy.max_retries
+
+                    def _resp_sock():
+                        s = conn.sock
+                        if s is not None:
+                            return s
+                        raw_fp = getattr(getattr(resp, "fp", None), "raw", None)
+                        return getattr(raw_fp, "_sock", None)
+
+                    while not proxy._stop_event.is_set():
+                        # Tighten socket read timeout ONLY while stuck in thinking so silent stalls trigger too
+                        if can_retry and not saw_output and thinking_started is not None and proxy.max_thinking_secs > 0:
+                            rem = max(0.2, proxy.max_thinking_secs - (time.monotonic() - thinking_started))
+                            rsock = _resp_sock()
+                            if rsock is not None:
+                                with contextlib.suppress(OSError):
+                                    rsock.settimeout(min(10.0, rem))
+                        try:
+                            line = resp.readline()
+                        except TimeoutError:
+                            if can_retry and not saw_output and thinking_started is not None and proxy.max_thinking_secs > 0:
+                                if (time.monotonic() - thinking_started) >= proxy.max_thinking_secs:
+                                    stalled_reason = f"thinking stalled silently past {int(proxy.max_thinking_secs)}s"
+                                    break
+                            continue
+                        if not line:
+                            if frame:
+                                self._write_chunk(bytes(frame))
+                                frame.clear()
+                            break
+                        frame.extend(line)
+                        if line not in (b"\n", b"\r\n"):
+                            continue
+
+                        # Inspect complete SSE frame
+                        for fl in bytes(frame).splitlines():
+                            if not fl.startswith(b"data:"):
+                                continue
+                            raw_d = fl[5:].strip()
+                            if not raw_d or raw_d == b"[DONE]":
+                                continue
+                            try:
+                                ev = json.loads(raw_d.decode("utf-8"))
+                            except (UnicodeDecodeError, ValueError):
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            et = ev.get("type")
+                            if et == "content_block_start":
+                                cb = ev.get("content_block") or {}
+                                cbt = cb.get("type")
+                                if cbt == "thinking":
+                                    in_thinking = True
+                                    if thinking_started is None:
+                                        thinking_started = time.monotonic()
+                                elif cbt in ("text", "tool_use", "server_tool_use"):
+                                    in_thinking = False
+                                    saw_output = True
+                                    rsock = _resp_sock()
+                                    if rsock is not None:
+                                        with contextlib.suppress(OSError):
+                                            rsock.settimeout(600.0)
+                            elif et == "content_block_stop":
+                                in_thinking = False
+                            elif et == "content_block_delta":
+                                delta = ev.get("delta") or {}
+                                dt_type = delta.get("type")
+                                if dt_type == "thinking_delta":
+                                    chunk_s = delta.get("thinking") or ""
+                                    thinking_chars += len(chunk_s)
+                                    thinking_buf = (thinking_buf + chunk_s)[-6000:]
+                                    if thinking_started is None:
+                                        thinking_started = time.monotonic()
+                                elif dt_type in ("text_delta", "input_json_delta"):
+                                    saw_output = True
+                                    in_thinking = False
+                                    rsock = _resp_sock()
+                                    if rsock is not None:
+                                        with contextlib.suppress(OSError):
+                                            rsock.settimeout(600.0)
+
+                        if can_retry and not saw_output and (in_thinking or thinking_chars > 0):
+                            elapsed = (time.monotonic() - thinking_started) if thinking_started is not None else 0.0
+                            if proxy.max_thinking_chars > 0 and thinking_chars >= proxy.max_thinking_chars:
+                                stalled_reason = f"thinking exceeded {proxy.max_thinking_chars} chars (~{proxy.max_thinking_chars // 4} tok)"
+                            elif proxy.max_thinking_secs > 0 and thinking_started is not None and elapsed >= proxy.max_thinking_secs:
+                                stalled_reason = f"thinking exceeded {int(proxy.max_thinking_secs)}s"
+                            elif _has_thinking_loop(thinking_buf):
+                                stalled_reason = "repetitive thinking loop detected"
+                            if stalled_reason:
+                                break
+
+                        self._write_chunk(bytes(frame))
+                        frame.clear()
+
+                    if stalled_reason:
+                        elapsed = (time.monotonic() - thinking_started) if thinking_started is not None else 0.0
+                        if resp is not None:
+                            with contextlib.suppress(OSError):
+                                resp.close()
+                        with contextlib.suppress(OSError):
+                            conn.close()
+                        proxy._record_stall(fp, attempt, stalled_reason, thinking_chars, elapsed)
+                        err_obj = {
+                            "type": "error",
+                            "error": {
+                                "type": "overloaded_error",
+                                "message": f"cell thinking guard: {stalled_reason} — auto-retrying ({attempt + 1}/{proxy.max_retries})",
+                            },
+                        }
+                        err_sse = f"event: error\ndata: {json.dumps(err_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self._write_chunk(err_sse)
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                        return
+
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    if fp:
+                        proxy._clear_retry(fp)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except OSError as e:
+                    with contextlib.suppress(OSError):
+                        err_body = json.dumps({
+                            "type": "error",
+                            "error": {"type": "api_error", "message": f"cell thinking guard upstream error: {e}"},
+                        }).encode("utf-8")
+                        self.send_response(502)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_body)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err_body)
+                        self.wfile.flush()
+                finally:
+                    if resp is not None:
+                        with contextlib.suppress(OSError):
+                            resp.close()
+                    with contextlib.suppress(OSError):
+                        conn.close()
+
+        return Handler
+
+
+@contextlib.contextmanager
+def _stall_guard_context(plan: dict, cmd: list):
+    """Wrap a local-harness Claude command with ThinkingGuardProxy via per-process --settings."""
+    upstream = plan.get("stall_guard_upstream") or ""
+    if not upstream:
+        yield list(cmd)
+        return
+    hspec = plan.get("harness_spec") or {}
+    proxy = ThinkingGuardProxy(
+        upstream,
+        max_thinking_chars=int(hspec.get("stall_max_thinking_chars") or 16000),
+        max_thinking_secs=float(hspec.get("stall_max_thinking_secs") or 150),
+        max_retries=int(hspec.get("stall_max_retries") if hspec.get("stall_max_retries") is not None else 2),
+    )
+    try:
+        override = json.dumps({"env": {"ANTHROPIC_BASE_URL": proxy.url}}, separators=(",", ":"))
+        yield [cmd[0], "--settings", override] + list(cmd[1:])
+    finally:
+        proxy.close()
+
+
 def _harness_session_file(sid: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid or "default")[:64] or "default"
     return _harness_cache_dir() / f"{safe}.json"
@@ -5647,6 +6168,8 @@ def cmd_harness(args, cfg):
                 flags.append("after-edit AST")
             if hspec.get("on_stop"):
                 flags.append("Stop test+dead-code gate")
+            if hspec.get("stall_guard"):
+                flags.append("thinking-stall guard")
             users = ", ".join(used_by.get(hname, [])) or "none"
             print(f"  {hname:<12} [{', '.join(flags) or 'minimal'}]  blueprints: {users}")
             if hspec.get("note"):
@@ -5664,6 +6187,17 @@ def cmd_harness(args, cfg):
         print(f"note        {h.get('note') or '-'}")
         print(f"after_edit  {bool(h.get('after_edit'))}")
         print(f"on_stop     {bool(h.get('on_stop'))}")
+        if h.get("stall_guard"):
+            mc = int(h.get("stall_max_thinking_chars") or 16000)
+            ms = int(h.get("stall_max_thinking_secs") or 150)
+            mr = int(h.get("stall_max_retries") if h.get("stall_max_retries") is not None else 2)
+            print(f"stall_guard True  (max ~{mc // 4} thinking tok / {ms}s, auto-retry x{mr})")
+        else:
+            print("stall_guard False")
+        if h.get("env"):
+            print("env defaults:")
+            for k, v in sorted(h["env"].items()):
+                print(f"  {k}={v}")
         if h.get("addendum"):
             print("\n--- persona addendum ---")
             print(h["addendum"].rstrip())
@@ -6167,6 +6701,8 @@ def cmd_loop(args, cfg):
         git_exclude_task(cwd)
 
     stalls = 0
+    timeouts = 0
+    step_timeout = max(0.0, float(getattr(args, "step_timeout", 0) or 0))
     for rnd in range(1, max_runs + 1):
         before_raw = p.read_text(encoding="utf-8")
         info = parse_task(before_raw)
@@ -6196,7 +6732,16 @@ def cmd_loop(args, cfg):
             return 0
 
         sys.stdout.flush()
-        rc = run_and_wait(cmd, env)
+        with _stall_guard_context(plan, cmd) as run_cmd:
+            rc = run_and_wait(run_cmd, env, timeout=step_timeout)
+        if rc == 124 and step_timeout > 0:
+            timeouts += 1
+            if timeouts >= 2:
+                print(f"loop stopped: '{name}' timed out twice in a row after {int(step_timeout)}s (progress saved in {TASK_FILE})")
+                return 124
+            print(f"note: round {rnd} timed out after {int(step_timeout)}s — retrying same item from {TASK_FILE}")
+            continue
+        timeouts = 0
         if rc != 0:
             print(f"loop stopped: '{name}' exited with code {rc} (progress saved in {TASK_FILE})")
             return rc
@@ -16941,6 +17486,8 @@ def build_parser():
     sp.add_argument("-s", "--step", action="append", metavar="STEP", help="initial checklist step when creating a task (repeatable)")
     sp.add_argument("-n", "--max-runs", type=int, default=10, metavar="N", help="maximum fresh rounds (default 10)")
     sp.add_argument("--delay", type=float, default=1.0, metavar="S", help="seconds between rounds (default 1)")
+    sp.add_argument("--step-timeout", type=float, default=0.0, metavar="S",
+                    help="max seconds per round before auto-retrying the same item (0 = off; default 0)")
     sp.add_argument("-m", "--model", help="model override for every round")
     sp.add_argument("--api-key", help="API key override for this loop")
     sp.add_argument("--reset", action="store_true", help="replace an existing open .cell-task.md with the new goal")

@@ -4198,6 +4198,274 @@ class HarnessTests(FakeHome):
         self.assertIn("default", buf_cli.getvalue())
         self.assertIn("local", buf_cli.getvalue())
         self.assertIn("Local-Model Working Discipline", buf_cli.getvalue())
+        self.assertIn("thinking-stall guard", buf_cli.getvalue())
+        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=55", buf_cli.getvalue())
+
+    def test_local_harness_env_defaults_and_isolation(self):
+        # Frontier blueprint (default harness) gets zero local anti-stall env vars or proxy
+        quiet(cell.cmd_add, blueprint_args("frontier", runtime="claude", provider="anthropic", model="opus", login=True), self.cfg)
+        plan_max = cell.build_plan(self.cfg, "frontier", self.proj)
+        self.assertEqual(plan_max["harness"], "default")
+        self.assertEqual(plan_max["stall_guard_upstream"], "")
+        for k in ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_CODE_EFFORT_LEVEL",
+                  "MAX_THINKING_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"):
+            self.assertNotIn(k, plan_max["settings_env"])
+
+        # Local blueprint (strata -> harness=local) gets early compact + effort/output caps + local stall guard
+        self.cfg.setdefault("providers", {})["strata"] = {"base_url": "http://127.0.0.1:18500"}
+        self.cfg.setdefault("keys", {})["strata"] = "not-a-real-key"
+        quiet(cell.cmd_add, blueprint_args("qwen", runtime="claude", provider="strata", model="qwen4-35b-a3b-balanced", login=False), self.cfg)
+        plan_q = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertEqual(plan_q["harness"], "local")
+        self.assertEqual(plan_q["stall_guard_upstream"], "http://127.0.0.1:18500")
+        self.assertEqual(plan_q["settings_env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "55")
+        self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high")
+        self.assertEqual(plan_q["settings_env"]["MAX_THINKING_TOKENS"], "4096")
+        self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
+        cell.write_instance(plan_q, self.cfg, self.proj)
+        s1 = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertEqual(s1["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "55")
+
+        # Switching harness back to default removes managed anti-stall env keys cleanly
+        self.cfg["blueprints"]["qwen"]["harness"] = "default"
+        plan_back = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertEqual(plan_back["stall_guard_upstream"], "")
+        cell.write_instance(plan_back, self.cfg, self.proj)
+        s2 = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertNotIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", s2.get("env", {}))
+        self.assertNotIn("MAX_THINKING_TOKENS", s2.get("env", {}))
+
+        # Non-local URLs never activate stall_guard proxy even with harness=local
+        self.cfg.setdefault("providers", {})["remote_p"] = {"base_url": "https://api.example.test"}
+        self.cfg.setdefault("keys", {})["remote_p"] = "test-k"
+        quiet(cell.cmd_add, blueprint_args("rem", runtime="claude", provider="remote_p", model="m1", login=False), self.cfg)
+        self.cfg["blueprints"]["rem"]["harness"] = "local"
+        plan_rem = cell.build_plan(self.cfg, "rem", self.proj)
+        self.assertEqual(plan_rem["stall_guard_upstream"], "")
+        with self.assertRaises(cell.CellError):
+            cell.ThinkingGuardProxy("https://api.example.test")
+
+    def test_thinking_loop_detector(self):
+        # Short or varied reasoning must never false-positive
+        self.assertFalse(cell._has_thinking_loop("step 1 check file. step 2 edit."))
+        varied = "".join(f"Checking edge case number {i} in module_{i}.py carefully. " for i in range(80))
+        self.assertGreater(len(varied), 2400)
+        self.assertFalse(cell._has_thinking_loop(varied))
+
+        # Verbatim repeating block triggers
+        loop_chunk = "Wait, let me double-check whether the schedule overnight math subtracts h twice before I write the test. "
+        self.assertTrue(cell._has_thinking_loop("intro " * 300 + loop_chunk * 5))
+
+        # Repeating clause separated by different filler triggers
+        clause = "Let me check if has_other_lesson_for_video handles None safely."
+        mixed = "x " * 1100 + " ".join(f"{clause} Also note {i}." for i in range(5))
+        self.assertTrue(cell._has_thinking_loop(mixed))
+
+    def test_thinking_guard_proxy_breaks_stalls_rewrites_retries_and_passes_tool_use(self):
+        import http.client
+        import threading
+
+        seen_bodies = []
+        mode = {"step": 0}
+
+        class FakeUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                body = b'{"data":[{"id":"qwen4"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                obj = json.loads(raw.decode("utf-8"))
+                seen_bodies.append(obj)
+                step = mode["step"]
+                mode["step"] += 1
+
+                def send_sse(frames, pause_after=None):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for idx, fr in enumerate(frames):
+                        try:
+                            self.wfile.write(fr.encode("utf-8"))
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        if pause_after is not None and idx == pause_after:
+                            time.sleep(1.5)
+
+                msg_start = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[]}}\n\n'
+                if step == 0:
+                    # Exceeds max_thinking_chars=300
+                    frames = [
+                        msg_start,
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+                    ] + [
+                        f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{"a" * 80}"}}}}\n\n'
+                        for _ in range(10)
+                    ]
+                    send_sse(frames)
+                elif step == 1:
+                    # Retry #1 stalls again (char cap)
+                    frames = [
+                        msg_start,
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+                    ] + [
+                        f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{"b" * 120}"}}}}\n\n'
+                        for _ in range(6)
+                    ]
+                    send_sse(frames)
+                elif step == 2:
+                    # Retry #2 succeeds with text_delta
+                    send_sse([
+                        msg_start,
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+                        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered_ok"}}\n\n',
+                        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+                        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                    ])
+                elif step == 3:
+                    # Large tool_use Write call (2500 chars > 300 thinking cap) MUST pass through intact
+                    send_sse([
+                        msg_start,
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+                        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"brief plan"}}\n\n',
+                        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu1","name":"Write","input":{}}}\n\n',
+                        f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":1,"delta":{{"type":"input_json_delta","partial_json":"{"x" * 2500}"}}}}\n\n',
+                        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+                        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                    ])
+                else:
+                    # Silent hang mid-thinking past max_thinking_secs=0.4
+                    send_sse([
+                        msg_start,
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+                        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}\n\n',
+                    ], pause_after=2)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
+        self.addCleanup(lambda: (upstream.shutdown(), upstream.server_close()))
+        ut = threading.Thread(target=upstream.serve_forever, daemon=True)
+        ut.start()
+
+        proxy = cell.ThinkingGuardProxy(
+            f"http://127.0.0.1:{upstream.server_address[1]}",
+            max_thinking_chars=300, max_thinking_secs=0.4, max_retries=2,
+        )
+        self.addCleanup(proxy.close)
+
+        def post_msg(messages):
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+            try:
+                body = json.dumps({
+                    "model": "qwen4-35b-a3b-balanced",
+                    "stream": True,
+                    "max_tokens": 16384,
+                    "output_config": {"effort": "high"},
+                    "thinking": {"type": "adaptive"},
+                    "messages": messages,
+                }).encode("utf-8")
+                conn.request("POST", "/v1/messages?beta=true", body=body,
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                return resp.status, resp.read().decode("utf-8", "replace")
+            finally:
+                conn.close()
+
+        # Non-SSE GET passthrough works
+        conn_g = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            conn_g.request("GET", "/v1/models")
+            rg = conn_g.getresponse()
+            self.assertEqual(rg.status, 200)
+            self.assertIn(b"qwen4", rg.read())
+        finally:
+            conn_g.close()
+
+        same_msgs = [{"role": "user", "content": "write tests"}]
+        # Attempt 0: thinking exceeds 300 chars -> overloaded_error SSE
+        st0, b0 = post_msg(same_msgs)
+        self.assertEqual(st0, 200)
+        self.assertIn("overloaded_error", b0)
+        self.assertEqual(seen_bodies[0]["output_config"]["effort"], "high")
+
+        # Attempt 1 (auto-retry): effort lowered to medium + nudge appended -> stalls again
+        st1, b1 = post_msg(same_msgs)
+        self.assertEqual(st1, 200)
+        self.assertIn("overloaded_error", b1)
+        self.assertEqual(seen_bodies[1]["output_config"]["effort"], "medium")
+        self.assertIn("Thinking budget reached", seen_bodies[1]["messages"][-1]["content"])
+
+        # Attempt 2 (2nd auto-retry): thinking disabled + effort low -> succeeds & clears retry state
+        st2, b2 = post_msg(same_msgs)
+        self.assertEqual(st2, 200)
+        self.assertIn("recovered_ok", b2)
+        self.assertEqual(seen_bodies[2]["thinking"], {"type": "disabled"})
+        self.assertEqual(seen_bodies[2]["output_config"]["effort"], "low")
+        self.assertIn("Thinking disabled", seen_bodies[2]["messages"][-1]["content"])
+
+        # Big tool_use stream is NEVER interrupted
+        st3, b3 = post_msg([{"role": "user", "content": "write big file"}])
+        self.assertEqual(st3, 200)
+        self.assertIn("x" * 2500, b3)
+        self.assertNotIn("overloaded_error", b3)
+
+        # Silent mid-thinking hang triggers wall-clock cutoff cleanly
+        t0 = time.monotonic()
+        st4, b4 = post_msg([{"role": "user", "content": "hang silently"}])
+        dt_s = time.monotonic() - t0
+        self.assertEqual(st4, 200)
+        self.assertIn("overloaded_error", b4)
+        self.assertLess(dt_s, 1.3)
+        self.assertEqual(len(proxy.events), 3)
+
+    def test_loop_step_timeout_retries_hung_round(self):
+        # Fake agent hangs on first call, completes the task on second call
+        marker = self.proj / "calls.txt"
+        bin_dir = self.proj / "_bin"
+        bin_dir.mkdir(exist_ok=True)
+        stub = bin_dir / "hang_agent"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys, time\n"
+            f"m = pathlib.Path({str(marker)!r})\n"
+            "n = int(m.read_text()) + 1 if m.exists() else 1\n"
+            "m.write_text(str(n))\n"
+            "if n == 1:\n"
+            "    time.sleep(30)\n"
+            "t = pathlib.Path('.cell-task.md')\n"
+            "t.write_text(t.read_text().replace('- [ ]', '- [x]', 1))\n"
+        )
+        stub.chmod(0o755)
+        self.cfg.setdefault("runtimes", {})["hangrt"] = {
+            "binary": str(stub), "prompt_flag": "-p", "env_var": "HANGRT_DIR",
+            "dir_prefix": ".hang-", "providers": ["anthropic"],
+        }
+        quiet(cell.cmd_add, blueprint_args("hloop", runtime="hangrt", provider="anthropic", model="m1", login=True), self.cfg)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cell.cmd_loop(Namespace(
+                target=["hloop", "Recover hung round"], step=["step 1"],
+                max_runs=4, delay=0.0, step_timeout=0.6,
+                model=None, api_key=None, reset=True, dry_run=False,
+            ), self.cfg)
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("timed out", buf.getvalue())
+        self.assertIn("loop complete: all 1/1 items done", buf.getvalue())
+        self.assertEqual(marker.read_text(), "2")
+
 
 
 
