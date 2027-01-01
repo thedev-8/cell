@@ -4201,7 +4201,7 @@ class HarnessTests(FakeHome):
         self.assertIn("thinking+text loop guard", buf_cli.getvalue())
         self.assertIn("lean persona", buf_cli.getvalue())
         self.assertIn("Bash nudges", buf_cli.getvalue())
-        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=55", buf_cli.getvalue())
+        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70", buf_cli.getvalue())
 
     def test_local_harness_env_defaults_and_isolation(self):
         # Frontier blueprint (default harness) gets zero local anti-stall env vars or proxy
@@ -4220,13 +4220,13 @@ class HarnessTests(FakeHome):
         plan_q = cell.build_plan(self.cfg, "qwen", self.proj)
         self.assertEqual(plan_q["harness"], "local")
         self.assertEqual(plan_q["stall_guard_upstream"], "http://127.0.0.1:18500")
-        self.assertEqual(plan_q["settings_env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "55")
+        self.assertEqual(plan_q["settings_env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "70")
         self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high")
         self.assertEqual(plan_q["settings_env"]["MAX_THINKING_TOKENS"], "4096")
         self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
         cell.write_instance(plan_q, self.cfg, self.proj)
         s1 = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
-        self.assertEqual(s1["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "55")
+        self.assertEqual(s1["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "70")
 
         # Switching harness back to default removes managed anti-stall env keys cleanly
         self.cfg["blueprints"]["qwen"]["harness"] = "default"
@@ -4681,6 +4681,67 @@ class HarnessTests(FakeHome):
         self.assertFalse(any("GoodClient" in x for x in issues), issues)
         self.assertTrue(any("HTTP 429 is retried" in x for x in issues), issues)
         self.assertEqual(len(issues), 2, issues)
+
+    def test_fast_compact_rewrites_compaction_summary_requests_only(self):
+        import http.client
+        import threading
+
+        seen = []
+
+        class FakeCompactUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                obj = json.loads(self.rfile.read(n).decode("utf-8"))
+                seen.append(obj)
+                body = b'{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCompactUpstream)
+        self.addCleanup(lambda: (up.shutdown(), up.server_close()))
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+
+        proxy = cell.ThinkingGuardProxy(f"http://127.0.0.1:{up.server_address[1]}", fast_compact=True)
+        self.addCleanup(proxy.close)
+
+        def send(prompt):
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+            try:
+                body = json.dumps({
+                    "model": "qwen4", "max_tokens": 16384,
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "high"},
+                    "messages": [{"role": "user", "content": prompt}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                conn.close()
+
+        # Normal coding prompt passes through untouched
+        self.assertEqual(send("Fix bug in schedule.py"), 200)
+        self.assertEqual(seen[0]["thinking"], {"type": "adaptive"})
+        self.assertEqual(seen[0]["output_config"]["effort"], "high")
+        self.assertEqual(seen[0]["max_tokens"], 16384)
+
+        # Compaction summary request gets thinking=disabled, effort=low, max_tokens<=6144
+        self.assertEqual(send("Your task is to create a detailed summary of the conversation so far."), 200)
+        self.assertEqual(seen[1]["thinking"], {"type": "disabled"})
+        self.assertEqual(seen[1]["output_config"]["effort"], "low")
+        self.assertEqual(seen[1]["max_tokens"], 6144)
+        self.assertTrue(any(e.get("kind") == "fast_compact" for e in proxy.events), proxy.events)
+
 
 
 

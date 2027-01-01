@@ -68,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.19.0"
-WHATS_NEW = "Local-model harness v2 (harness 'local'): lean domain-trimmed persona, text-loop breaker in ThinkingGuardProxy, PreToolUse Bash nudges (Read/Grep + unpiped timed pytest), and leaked-session + 429-retry AST checks (frontier blueprints untouched)"
+VERSION = "2.19.1"
+WHATS_NEW = "Local-model harness tuning (harness 'local'): auto-compact calibrated to 70% effective window (~80k on 131k ctx, right before stall zone) and fast compaction-summary rewrite in ThinkingGuardProxy"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -601,14 +601,14 @@ DEFAULT_HARNESSES = {
         "stall_guard": False,
     },
     "local": {
-        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — lean persona, early 55% auto-compact, thinking+text loop watchdog proxy, Bash nudges, AST edit checks, and 1-shot test + dead-code Stop gate",
+        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — lean persona, tuned 70% auto-compact (~80k), fast compaction, thinking+text loop watchdog proxy, Bash nudges, AST edit checks, and 1-shot test + dead-code Stop gate",
         "addendum": LOCAL_HARNESS_ADDENDUM,
         "slim_persona": True,
         "before_bash": True,
         "after_edit": True,
         "on_stop": True,
         "env": {
-            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "55",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "70",
             "CLAUDE_CODE_EFFORT_LEVEL": "high",
             "MAX_THINKING_TOKENS": "4096",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384",
@@ -619,6 +619,7 @@ DEFAULT_HARNESSES = {
         "stall_max_retries": 2,              # retry #1: lower effort + nudge; retry #2: disable thinking
         "guard_text_loops": True,            # cleanly finish turn if text_delta repeats 4x verbatim
         "stall_text_loop_min_chars": 2400,
+        "fast_compact": True,                # disable thinking + low effort on compaction summary turns
     },
 }
 
@@ -5523,6 +5524,47 @@ def _append_user_nudge(messages: list, nudge: str):
             return
 
 
+def _last_user_text(body_obj: dict) -> str:
+    msgs = body_obj.get("messages")
+    if not isinstance(msgs, list):
+        return ""
+    for msg in reversed(msgs):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            c = msg.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                return "\n".join(str(b.get("text") or "") for b in c
+                                 if isinstance(b, dict) and b.get("type") == "text")
+            return ""
+    return ""
+
+
+def _is_compact_request(body_obj: dict) -> bool:
+    """True when Claude Code is asking the model to write an auto-compaction summary."""
+    low = _last_user_text(body_obj).lower()
+    if not low:
+        return False
+    if "your task is to create a detailed summary of the conversation" in low:
+        return True
+    return ("<analysis>" in low and "<summary>" in low and "conversation so far" in low)
+
+
+def _rewrite_compact_body(body_obj: dict) -> bytes:
+    """Keep compaction summaries fast and concise: disable thinking, low effort, cap max_tokens."""
+    obj = json.loads(json.dumps(body_obj))
+    obj["thinking"] = {"type": "disabled"}
+    oc = dict(obj.get("output_config") or {}) if isinstance(obj.get("output_config"), dict) else {}
+    oc["effort"] = "low"
+    obj["output_config"] = oc
+    try:
+        cur_max = int(obj.get("max_tokens") or 6144)
+    except (TypeError, ValueError):
+        cur_max = 6144
+    obj["max_tokens"] = min(cur_max, 6144)
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
 def _rewrite_retry_body(body_obj: dict, attempt: int) -> bytes:
     """Adjust effort / thinking on an automatic post-stall retry (in-flight only)."""
     obj = json.loads(json.dumps(body_obj))
@@ -5589,7 +5631,7 @@ class ThinkingGuardProxy:
     def __init__(self, upstream: str, *, max_thinking_chars: int = 16000,
                  max_thinking_secs: float = 150.0, max_retries: int = 2,
                  retry_ttl: float = 300.0, guard_text_loops: bool = True,
-                 text_loop_min_chars: int = 2400):
+                 text_loop_min_chars: int = 2400, fast_compact: bool = True):
         if not _is_local_url(upstream):
             raise CellError(f"stall guard refuses non-local upstream URL: {upstream}")
         parsed = urllib.parse.urlsplit(upstream.rstrip("/"))
@@ -5604,6 +5646,7 @@ class ThinkingGuardProxy:
         self.retry_ttl = float(retry_ttl)
         self.guard_text_loops = bool(guard_text_loops)
         self.text_loop_min_chars = max(800, int(text_loop_min_chars))
+        self.fast_compact = bool(fast_compact)
         self._lock = threading.Lock()
         self._retries: dict = {}
         self.events: list = []
@@ -5661,6 +5704,17 @@ class ThinkingGuardProxy:
             "fp": fp,
             "reason": "repetitive text output loop detected",
             "text_chars": text_chars,
+        }
+        with self._lock:
+            self.events.append(rec)
+        _log_stall_guard_event(rec)
+
+    def _record_fast_compact(self, fp: str):
+        rec = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "kind": "fast_compact",
+            "fp": fp,
+            "reason": "compaction summary routed with thinking=disabled, effort=low, max_tokens<=6144",
         }
         with self._lock:
             self.events.append(rec)
@@ -5727,7 +5781,10 @@ class ThinkingGuardProxy:
                     if isinstance(body_obj, dict):
                         fp = _request_fingerprint(body_obj)
                         attempt = proxy._get_attempt(fp)
-                        if attempt > 0:
+                        if proxy.fast_compact and _is_compact_request(body_obj):
+                            send_body = _rewrite_compact_body(body_obj)
+                            proxy._record_fast_compact(fp)
+                        elif attempt > 0:
                             send_body = _rewrite_retry_body(body_obj, attempt)
 
                 fwd_headers = {}
@@ -6007,6 +6064,7 @@ def _stall_guard_context(plan: dict, cmd: list):
         max_retries=int(hspec.get("stall_max_retries") if hspec.get("stall_max_retries") is not None else 2),
         guard_text_loops=bool(hspec.get("guard_text_loops", True)),
         text_loop_min_chars=int(hspec.get("stall_text_loop_min_chars") or 2400),
+        fast_compact=bool(hspec.get("fast_compact", True)),
     )
     try:
         override = json.dumps({"env": {"ANTHROPIC_BASE_URL": proxy.url}}, separators=(",", ":"))
