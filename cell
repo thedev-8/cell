@@ -68,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.19.1"
-WHATS_NEW = "Local-model harness tuning (harness 'local'): auto-compact calibrated to 70% effective window (~80k on 131k ctx, right before stall zone) and fast compaction-summary rewrite in ThinkingGuardProxy"
+VERSION = "2.20.0"
+WHATS_NEW = "Local-model native thinking budget enforcement (harness 'local'): ThinkingGuardProxy translates Claude Code's unbounded thinking=adaptive into server-enforced thinking.budget_tokens mapped from effort (768..4096), preventing runaway stalls in a single turn"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -614,9 +614,10 @@ DEFAULT_HARNESSES = {
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384",
         },
         "stall_guard": True,
-        "stall_max_thinking_chars": 16000,   # ~4,000 thinking tokens
+        "thinking_budget_tokens": 2560,      # translate adaptive thinking -> server-enforced budget_tokens (by effort)
+        "stall_max_thinking_chars": 16000,   # ~4,000 thinking tokens safety ceiling
         "stall_max_thinking_secs": 150,      # 2.5 min inside a single thinking block
-        "stall_max_retries": 2,              # retry #1: lower effort + nudge; retry #2: disable thinking
+        "stall_max_retries": 2,              # retry #1: budget_tokens=512 + nudge; retry #2: disable thinking
         "guard_text_loops": True,            # cleanly finish turn if text_delta repeats 4x verbatim
         "stall_text_loop_min_chars": 2400,
         "fast_compact": True,                # disable thinking + low effort on compaction summary turns
@@ -5565,6 +5566,50 @@ def _rewrite_compact_body(body_obj: dict) -> bytes:
     return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
 
+_EFFORT_THINKING_BUDGETS = {
+    "low": 768,
+    "medium": 1536,
+    "high": 2560,
+    "xhigh": 4096,
+    "max": 4096,
+}
+
+
+def _apply_thinking_budget(body_obj: dict, default_budget: int = 2560) -> bytes:
+    """Translate Claude Code's unbounded `thinking: {type: adaptive}` into an explicit
+    server-enforced `thinking: {type: enabled, budget_tokens: N}` mapped from effort,
+    so local engines (e.g. Strata) close </think> cleanly and act in a single turn."""
+    if not default_budget or default_budget <= 0:
+        return b""
+    t = body_obj.get("thinking")
+    if not isinstance(t, dict) or t.get("type") == "disabled":
+        return b""
+    oc = body_obj.get("output_config") if isinstance(body_obj.get("output_config"), dict) else {}
+    effort = str(oc.get("effort") or "").strip().lower()
+    target = _EFFORT_THINKING_BUDGETS.get(effort, int(default_budget)) if effort else int(default_budget)
+    try:
+        max_tok = int(body_obj.get("max_tokens") or 16384)
+    except (TypeError, ValueError):
+        max_tok = 16384
+    cap = max(256, min(target, max_tok - 1024)) if max_tok > 1280 else max(128, max_tok // 2)
+    if t.get("type") == "adaptive":
+        obj = json.loads(json.dumps(body_obj))
+        obj["thinking"] = {"type": "enabled", "budget_tokens": cap}
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    if t.get("type") == "enabled":
+        try:
+            cur = int(t.get("budget_tokens") or 0)
+        except (TypeError, ValueError):
+            cur = 0
+        if cur <= 0 or cur > cap:
+            obj = json.loads(json.dumps(body_obj))
+            nt = dict(obj["thinking"])
+            nt["budget_tokens"] = cap
+            obj["thinking"] = nt
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return b""
+
+
 def _rewrite_retry_body(body_obj: dict, attempt: int) -> bytes:
     """Adjust effort / thinking on an automatic post-stall retry (in-flight only)."""
     obj = json.loads(json.dumps(body_obj))
@@ -5572,10 +5617,11 @@ def _rewrite_retry_body(body_obj: dict, attempt: int) -> bytes:
     if attempt == 1:
         oc["effort"] = "medium"
         obj["output_config"] = oc
-        if isinstance(obj.get("thinking"), dict) and obj["thinking"].get("type") == "enabled":
-            t = dict(obj["thinking"])
-            t["budget_tokens"] = min(int(t.get("budget_tokens") or 2048), 2048)
-            obj["thinking"] = t
+        try:
+            max_tok = int(obj.get("max_tokens") or 16384)
+        except (TypeError, ValueError):
+            max_tok = 16384
+        obj["thinking"] = {"type": "enabled", "budget_tokens": min(512, max(128, max_tok // 2))}
         _append_user_nudge(
             obj.get("messages"),
             "[Thinking budget reached — stop deliberating and emit the next single small tool call or concise answer immediately.]",
@@ -5631,7 +5677,8 @@ class ThinkingGuardProxy:
     def __init__(self, upstream: str, *, max_thinking_chars: int = 16000,
                  max_thinking_secs: float = 150.0, max_retries: int = 2,
                  retry_ttl: float = 300.0, guard_text_loops: bool = True,
-                 text_loop_min_chars: int = 2400, fast_compact: bool = True):
+                 text_loop_min_chars: int = 2400, fast_compact: bool = True,
+                 thinking_budget_tokens: int = 2560):
         if not _is_local_url(upstream):
             raise CellError(f"stall guard refuses non-local upstream URL: {upstream}")
         parsed = urllib.parse.urlsplit(upstream.rstrip("/"))
@@ -5647,6 +5694,7 @@ class ThinkingGuardProxy:
         self.guard_text_loops = bool(guard_text_loops)
         self.text_loop_min_chars = max(800, int(text_loop_min_chars))
         self.fast_compact = bool(fast_compact)
+        self.thinking_budget_tokens = max(0, int(thinking_budget_tokens))
         self._lock = threading.Lock()
         self._retries: dict = {}
         self.events: list = []
@@ -5786,6 +5834,10 @@ class ThinkingGuardProxy:
                             proxy._record_fast_compact(fp)
                         elif attempt > 0:
                             send_body = _rewrite_retry_body(body_obj, attempt)
+                        elif proxy.thinking_budget_tokens > 0:
+                            budgeted = _apply_thinking_budget(body_obj, proxy.thinking_budget_tokens)
+                            if budgeted:
+                                send_body = budgeted
 
                 fwd_headers = {}
                 for k, v in self.headers.items():
@@ -6065,6 +6117,7 @@ def _stall_guard_context(plan: dict, cmd: list):
         guard_text_loops=bool(hspec.get("guard_text_loops", True)),
         text_loop_min_chars=int(hspec.get("stall_text_loop_min_chars") or 2400),
         fast_compact=bool(hspec.get("fast_compact", True)),
+        thinking_budget_tokens=int(hspec.get("thinking_budget_tokens") if hspec.get("thinking_budget_tokens") is not None else 2560),
     )
     try:
         override = json.dumps({"env": {"ANTHROPIC_BASE_URL": proxy.url}}, separators=(",", ":"))

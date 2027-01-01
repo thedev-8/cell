@@ -4397,17 +4397,19 @@ class HarnessTests(FakeHome):
             conn_g.close()
 
         same_msgs = [{"role": "user", "content": "write tests"}]
-        # Attempt 0: thinking exceeds 300 chars -> overloaded_error SSE
+        # Attempt 0: thinking exceeds 300 chars -> overloaded_error SSE (adaptive translated -> budget_tokens)
         st0, b0 = post_msg(same_msgs)
         self.assertEqual(st0, 200)
         self.assertIn("overloaded_error", b0)
         self.assertEqual(seen_bodies[0]["output_config"]["effort"], "high")
+        self.assertEqual(seen_bodies[0]["thinking"], {"type": "enabled", "budget_tokens": 2560})
 
-        # Attempt 1 (auto-retry): effort lowered to medium + nudge appended -> stalls again
+        # Attempt 1 (auto-retry): effort lowered to medium + tight budget_tokens=512 + nudge -> stalls again
         st1, b1 = post_msg(same_msgs)
         self.assertEqual(st1, 200)
         self.assertIn("overloaded_error", b1)
         self.assertEqual(seen_bodies[1]["output_config"]["effort"], "medium")
+        self.assertEqual(seen_bodies[1]["thinking"], {"type": "enabled", "budget_tokens": 512})
         self.assertIn("Thinking budget reached", seen_bodies[1]["messages"][-1]["content"])
 
         # Attempt 2 (2nd auto-retry): thinking disabled + effort low -> succeeds & clears retry state
@@ -4729,9 +4731,9 @@ class HarnessTests(FakeHome):
             finally:
                 conn.close()
 
-        # Normal coding prompt passes through untouched
+        # Normal coding prompt translates adaptive thinking -> effort-mapped budget_tokens
         self.assertEqual(send("Fix bug in schedule.py"), 200)
-        self.assertEqual(seen[0]["thinking"], {"type": "adaptive"})
+        self.assertEqual(seen[0]["thinking"], {"type": "enabled", "budget_tokens": 2560})
         self.assertEqual(seen[0]["output_config"]["effort"], "high")
         self.assertEqual(seen[0]["max_tokens"], 16384)
 
@@ -4741,6 +4743,19 @@ class HarnessTests(FakeHome):
         self.assertEqual(seen[1]["output_config"]["effort"], "low")
         self.assertEqual(seen[1]["max_tokens"], 6144)
         self.assertTrue(any(e.get("kind") == "fast_compact" for e in proxy.events), proxy.events)
+
+        # Effort-mapped budget translation unit checks
+        for eff, exp in (("low", 768), ("medium", 1536), ("high", 2560), ("xhigh", 4096)):
+            out = json.loads(cell._apply_thinking_budget({
+                "max_tokens": 16384, "thinking": {"type": "adaptive"}, "output_config": {"effort": eff},
+            }))
+            self.assertEqual(out["thinking"], {"type": "enabled", "budget_tokens": exp})
+        # Respects disabled thinking and clamps when max_tokens is small
+        self.assertEqual(cell._apply_thinking_budget({"max_tokens": 4096, "thinking": {"type": "disabled"}}), b"")
+        clamped = json.loads(cell._apply_thinking_budget({
+            "max_tokens": 1500, "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"},
+        }))
+        self.assertEqual(clamped["thinking"], {"type": "enabled", "budget_tokens": 476})
 
 
 
