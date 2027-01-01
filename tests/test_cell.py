@@ -2824,6 +2824,95 @@ class StatusLineTests(unittest.TestCase):
         finally:
             sys.stdin = old_in
 
+    def test_strata_statusline_shows_tok_s_energy_and_electricity_cost(self):
+        import http.server
+        import threading
+
+        metrics = {
+            "instance_id": "inst-abc",
+            "live": {"state": "generating", "tok_s": 36.4},
+            "requests": [{"decode_tok_s": 28.0}],
+            "totals": {"prompt_ms": 10000.0, "decode_ms": 170000.0, "wrapup_ms": 0.0, "output_tokens": 5100},
+            "hardware": {"gpu_power": 50.0, "gpu_util": 98, "gpu_power_limit": 130.0, "cpu": 60.0},
+            "history": {"gpu_power": [6.4, 48.0, 52.0], "gpu_util": [99, 95, 100], "tok_s": [0.0, 34.0, 38.0], "cpu": [5.0, 58.0, 62.0]},
+        }
+        elec = {"usd_per_kwh": 0.116, "currency": "RM", "local_per_kwh": 0.484}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = Path(tmp) / "strata-power.json"
+            payload = {
+                "model": {"display_name": "qwen4-35b-a3b-balanced"},
+                "context_window": {"used_percentage": 14.2},
+                "cost": {"total_api_duration_ms": 180000},   # 3 minutes of active inference
+            }
+            stats = cell.compute_strata_stats(metrics, payload, elec, cache_path=cpath)
+            self.assertAlmostEqual(stats["tok_s"], 36.4)
+            self.assertTrue(stats["live"])
+            self.assertEqual(stats["scope"], "chat")
+            # gpu ~50W + cpu ~54W = 104W / 0.88 ~= 118.2W; 3 min = 0.05h -> ~5.91 Wh
+            self.assertGreater(stats["wh"], 5.0)
+            self.assertLess(stats["wh"], 7.0)
+            plain = cell.format_statusline(payload, "qwen", color=False, local_stats=stats)
+            self.assertIn("36.4 tok/s", plain)
+            self.assertIn("Wh", plain)
+            self.assertIn("~$0.000", plain)
+            self.assertIn("(RM 0.00", plain)
+
+            # Narrow terminal keeps USD and drops local currency suffix
+            narrow = cell.format_statusline({**payload, "terminal_width": 70}, "qwen", color=False, local_stats=stats)
+            self.assertIn("36.4 tok/s", narrow)
+            self.assertIn("~$0.000", narrow)
+            self.assertNotIn("(RM", narrow)
+
+            # Idle server reuses cached active watts and falls back to newest request decode_tok_s
+            idle_m = {**metrics, "live": {"state": "idle", "tok_s": None},
+                      "hardware": {"gpu_power": 5.0, "gpu_util": 2, "gpu_power_limit": 130.0, "cpu": 4.0},
+                      "history": {"gpu_power": [5.0], "gpu_util": [2], "cpu": [4.0]}}
+            stats_idle = cell.compute_strata_stats(idle_m, {"model": {"display_name": "qwen4"}}, elec, cache_path=cpath)
+            self.assertAlmostEqual(stats_idle["tok_s"], 28.0)
+            self.assertEqual(stats_idle["scope"], "server")
+            self.assertGreater(stats_idle["wall_w"], 100.0)
+
+        # End-to-end cmd_statusline against a tiny offline /metrics HTTP server
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/metrics" and self.headers.get("Authorization") == "Bearer test-k":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(metrics).encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        cfg = {
+            "blueprints": {"qwen": {"runtime": "claude", "provider": "strata", "model": "qwen4-35b-a3b-balanced"}},
+            "providers": {"strata": {"base_url": f"http://127.0.0.1:{srv.server_address[1]}"}},
+            "keys": {"strata": "test-k"},
+            "electricity": elec,
+        }
+        old_in = sys.stdin
+        buf = io.StringIO()
+        try:
+            sys.stdin = io.StringIO(json.dumps(payload))
+            with contextlib.redirect_stdout(buf):
+                rc = cell.cmd_statusline(Namespace(name="qwen"), cfg)
+        finally:
+            sys.stdin = old_in
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("36.4 tok/s", out)
+        self.assertIn("Wh", out)
+        self.assertIn("$", out)
+        self.assertIn("RM", out)
+
     def test_planned_settings_wires_statusline_without_overwriting_custom(self):
         plan = {
             "name": "max", "model": "opus", "permissions": "", "settings_env": {},

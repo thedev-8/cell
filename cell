@@ -2209,7 +2209,171 @@ def _color_pct(label: str, pct: float, *, color: bool) -> str:
     return s
 
 
-def format_statusline(payload: dict, name: str = "", *, color: bool = False, now=None, cached_quota=None) -> str:
+def _strata_power_cache_path() -> Path:
+    d = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / APP
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "strata-power.json"
+
+
+def _fetch_strata_metrics(base_url: str, key: str = "", auth: str = "token", timeout: float = 0.35) -> dict:
+    """Fetch live telemetry from a local Strata server's /metrics endpoint. Never contacts non-local hosts."""
+    if not base_url or not _is_local_url(base_url):
+        return {}
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    url = f"{base}/metrics"
+    headers = {"Accept": "application/json"}
+    if key:
+        if auth == "api-key":
+            headers["x-api-key"] = key
+        else:
+            headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(524288).decode("utf-8", "replace"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+
+
+def _fmt_energy(wh: float) -> str:
+    if wh >= 1000.0:
+        return f"~{wh / 1000.0:.2f} kWh"
+    if wh >= 10.0:
+        return f"~{wh:.1f} Wh"
+    if wh >= 1.0:
+        return f"~{wh:.2f} Wh"
+    return f"~{wh:.2f} Wh"
+
+
+def _fmt_money(amount: float, prefix: str) -> str:
+    if amount <= 0:
+        return f"{prefix}0.00"
+    if amount < 0.0001:
+        return f"<{prefix}0.0001"
+    if amount < 0.01:
+        return f"{prefix}{amount:.4f}"
+    if amount < 1.0:
+        return f"{prefix}{amount:.3f}"
+    return f"{prefix}{amount:.2f}"
+
+
+def compute_strata_stats(metrics: dict, payload: dict, elec_cfg: dict = None, *, cache_path: Path = None) -> dict:
+    """Extract live/recent tok/s, approximate active electricity (Wh), and cost from Strata /metrics."""
+    if not isinstance(metrics, dict) or not metrics:
+        return {}
+    elec = elec_cfg if isinstance(elec_cfg, dict) else {}
+    usd_kwh = float(elec.get("usd_per_kwh") or 0.15)
+    local_cur = str(elec.get("currency") or "").strip()
+    local_kwh = float(elec.get("local_per_kwh") or 0.0) if local_cur else 0.0
+    fixed_watts = float(elec.get("watts") or 0.0)
+
+    # 1. Token speed: live streaming tok/s while generating, else newest request decode_tok_s, else totals avg
+    live = metrics.get("live") if isinstance(metrics.get("live"), dict) else {}
+    reqs = metrics.get("requests") if isinstance(metrics.get("requests"), list) else []
+    totals = metrics.get("totals") if isinstance(metrics.get("totals"), dict) else {}
+    tok_s = 0.0
+    is_live = False
+    if live.get("state") not in (None, "idle") and isinstance(live.get("tok_s"), (int, float)) and live["tok_s"] > 0:
+        tok_s = float(live["tok_s"])
+        is_live = True
+    else:
+        for r in reqs:
+            if isinstance(r, dict) and isinstance(r.get("decode_tok_s"), (int, float)) and r["decode_tok_s"] > 0:
+                tok_s = float(r["decode_tok_s"])
+                break
+        if tok_s <= 0:
+            out_t = totals.get("output_tokens") or 0
+            dec_ms = totals.get("decode_ms") or 0
+            if isinstance(out_t, (int, float)) and isinstance(dec_ms, (int, float)) and out_t > 0 and dec_ms > 0:
+                tok_s = float(out_t) / (float(dec_ms) / 1000.0)
+
+    # 2. Active compute watts: observe real GPU watts + CPU% during load, persist per Strata instance_id
+    hw = metrics.get("hardware") if isinstance(metrics.get("hardware"), dict) else {}
+    hist = metrics.get("history") if isinstance(metrics.get("history"), dict) else {}
+    inst_id = str(metrics.get("instance_id") or "")
+    cpath = cache_path or _strata_power_cache_path()
+
+    cached = {}
+    try:
+        if cpath.is_file():
+            raw_c = json.loads(cpath.read_text(encoding="utf-8"))
+            if isinstance(raw_c, dict) and raw_c.get("instance_id") == inst_id:
+                cached = raw_c
+    except (OSError, ValueError):
+        cached = {}
+
+    gpu_samples, cpu_samples = [], []
+    h_gp = hist.get("gpu_power") if isinstance(hist.get("gpu_power"), list) else []
+    h_ts = hist.get("tok_s") if isinstance(hist.get("tok_s"), list) else []
+    h_pf = hist.get("prefill_tok_s_mean") if isinstance(hist.get("prefill_tok_s_mean"), list) else []
+    h_cpu = hist.get("cpu") if isinstance(hist.get("cpu"), list) else []
+    for idx, gp in enumerate(h_gp):
+        active_tok = (idx < len(h_ts) and isinstance(h_ts[idx], (int, float)) and h_ts[idx] > 0) or (
+            idx < len(h_pf) and isinstance(h_pf[idx], (int, float)) and h_pf[idx] > 0
+        )
+        if active_tok and isinstance(gp, (int, float)) and gp >= 15.0:
+            gpu_samples.append(float(gp))
+            if idx < len(h_cpu) and isinstance(h_cpu[idx], (int, float)):
+                cpu_samples.append(float(h_cpu[idx]))
+    if live.get("state") in ("generating", "reading") and isinstance(hw.get("gpu_power"), (int, float)) and hw["gpu_power"] >= 15.0:
+        gpu_samples.append(float(hw["gpu_power"]))
+        if isinstance(hw.get("cpu"), (int, float)):
+            cpu_samples.append(float(hw["cpu"]))
+
+    obs_gpu_w = cached.get("gpu_w") if isinstance(cached.get("gpu_w"), (int, float)) and cached["gpu_w"] >= 15.0 else None
+    obs_cpu_pct = cached.get("cpu_pct") if obs_gpu_w is not None and isinstance(cached.get("cpu_pct"), (int, float)) else None
+    if gpu_samples:
+        cur_g = sum(gpu_samples) / len(gpu_samples)
+        obs_gpu_w = cur_g if obs_gpu_w is None else (0.7 * obs_gpu_w + 0.3 * cur_g)
+    if cpu_samples:
+        cur_c = sum(cpu_samples) / len(cpu_samples)
+        obs_cpu_pct = cur_c if obs_cpu_pct is None else (0.7 * obs_cpu_pct + 0.3 * cur_c)
+    if inst_id and (gpu_samples or cpu_samples):
+        with contextlib.suppress(OSError):
+            arm_write(cpath, json.dumps({"instance_id": inst_id, "gpu_w": obs_gpu_w, "cpu_pct": obs_cpu_pct}).encode("utf-8"))
+
+    if fixed_watts > 0:
+        wall_w = fixed_watts
+    else:
+        lim = hw.get("gpu_power_limit")
+        gpu_w = float(obs_gpu_w) if obs_gpu_w is not None else (
+            min(max(float(lim) * 0.40, 35.0), 150.0) if isinstance(lim, (int, float)) and lim > 0 else 50.0
+        )
+        cpu_w = max(15.0, min(120.0, 90.0 * (float(obs_cpu_pct) / 100.0))) if obs_cpu_pct is not None else 50.0
+        wall_w = (gpu_w + cpu_w) / 0.88   # include ~12% laptop/PSU AC-DC conversion loss
+
+    # 3. Active inference time: this chat's API duration when present, else Strata server cumulative inference time
+    cost_obj = payload.get("cost") if isinstance(payload, dict) and isinstance(payload.get("cost"), dict) else {}
+    api_ms = cost_obj.get("total_api_duration_ms")
+    if isinstance(api_ms, (int, float)) and api_ms > 0:
+        active_s = float(api_ms) / 1000.0
+        scope = "chat"
+    else:
+        srv_ms = sum(float(totals.get(k) or 0) for k in ("prompt_ms", "decode_ms", "wrapup_ms")
+                     if isinstance(totals.get(k), (int, float)))
+        active_s = srv_ms / 1000.0
+        scope = "server"
+
+    wh = active_s * wall_w / 3600.0
+    kwh = wh / 1000.0
+    return {
+        "tok_s": tok_s,
+        "live": is_live,
+        "wall_w": round(wall_w, 1),
+        "wh": wh,
+        "scope": scope,
+        "usd": kwh * usd_kwh,
+        "local_cur": local_cur,
+        "local_cost": kwh * local_kwh if local_cur and local_kwh > 0 else 0.0,
+    }
+
+
+def format_statusline(payload: dict, name: str = "", *, color: bool = False, now=None, cached_quota=None,
+                      local_stats=None) -> str:
     """Turn Claude Code's or Antigravity's statusLine JSON payload into one short bottom-bar line."""
     if not isinstance(payload, dict):
         return ""
@@ -2268,6 +2432,25 @@ def format_statusline(payload: dict, name: str = "", *, color: bool = False, now
                 if rem:
                     seg += f" ({rem})"
                 parts.append(seg)
+
+    if isinstance(local_stats, dict) and local_stats:
+        tok_s = local_stats.get("tok_s") or 0.0
+        if isinstance(tok_s, (int, float)) and tok_s > 0:
+            spd = f"{tok_s:.1f} tok/s"
+            parts.append(f"\x1b[38;2;96;210;255m{spd}\x1b[0m" if color else spd)
+        wh = local_stats.get("wh")
+        if isinstance(wh, (int, float)) and wh > 0:
+            e_txt = _fmt_energy(float(wh))
+            if local_stats.get("scope") == "server" and not narrow:
+                e_txt += " total"
+            usd = float(local_stats.get("usd") or 0.0)
+            c_txt = f"~{_fmt_money(usd, '$')}"
+            lcur = local_stats.get("local_cur") or ""
+            lcost = float(local_stats.get("local_cost") or 0.0)
+            if lcur and lcost > 0 and not narrow:
+                c_txt += f" ({lcur} {_fmt_money(lcost, '')})"
+            pwr = f"{e_txt} · {c_txt}"
+            parts.append(f"\x1b[38;2;120;210;120m{pwr}\x1b[0m" if color else pwr)
     return " · ".join(parts)
 
 
@@ -2282,6 +2465,8 @@ def cmd_statusline(args, cfg):
     except (OSError, ValueError):
         return 0
     cached_quota = None
+    local_stats = None
+    bp_name = getattr(args, "name", "") or ""
     if isinstance(data, dict) and (data.get("product") == "antigravity" or isinstance(data.get("quota"), dict)):
         cached_quota, age = _agy_quota_load()
         model_obj = data.get("model")
@@ -2290,8 +2475,20 @@ def cmd_statusline(args, cfg):
         live_q = data.get("quota") if isinstance(data.get("quota"), dict) else {}
         if age > 90 or any(k not in live_q and k not in cached_quota for k in need):
             _agy_quota_refresh_async()
+    elif isinstance(data, dict) and bp_name and isinstance(cfg, dict):
+        bp = (cfg.get("blueprints") or {}).get(bp_name)
+        if isinstance(bp, dict):
+            providers = get_providers(cfg)
+            prov_name = bp.get("provider", "")
+            prov = providers.get(prov_name) or {}
+            base_url = prov.get("base_url") or ""
+            if base_url and _is_local_url(base_url) and (prov_name == "strata" or prov.get("auto_context")):
+                key, _ = resolve_key(cfg, bp, providers)
+                metrics = _fetch_strata_metrics(base_url, key=key or "", auth=prov.get("auth", "token"))
+                if metrics:
+                    local_stats = compute_strata_stats(metrics, data, cfg.get("electricity"))
     use_color = not bool(os.environ.get("NO_COLOR")) and os.environ.get("TERM", "").lower() != "dumb"
-    line = format_statusline(data, getattr(args, "name", "") or "", color=use_color, cached_quota=cached_quota)
+    line = format_statusline(data, bp_name, color=use_color, cached_quota=cached_quota, local_stats=local_stats)
     if line:
         print(line)
     return 0
