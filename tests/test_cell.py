@@ -3873,4 +3873,139 @@ class TestVoiceSpeak(FakeHome):
             os.environ.pop("CELL_LEARN_CHILD", None)
 
 
+class TaskAndLoopTests(FakeHome):
+    """Per-folder .cell-task.md board, SessionStart/compact hook, and fresh-context cell loop."""
+
+    def setUp(self):
+        super().setUp()
+        self.proj = self.home / "work" / "taskproj"
+        self.proj.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.proj)], check=True)
+        os.chdir(self.proj)
+
+    def _task(self, action="show", text=None, step=None, force=False, yes=False):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cell.cmd_task(Namespace(action=action, text=text or [], step=step, force=force, yes=yes), self.cfg)
+        return rc, buf.getvalue()
+
+    def test_task_lifecycle_git_exclude_and_hook_injection(self):
+        # No task file -> hook prints nothing (0 bytes, zero context cost)
+        self.assertEqual(cell.task_hook_output(self.proj), "")
+        _, out_empty = self._task("show")
+        self.assertIn("cell task set", out_empty)
+
+        # Create task with steps, kept out of git
+        self._task("set", ["Ship billing API"], step=["Add endpoint", "Write tests"])
+        p = self.proj / cell.TASK_FILE
+        self.assertTrue(p.is_file())
+        self.assertIn(cell.TASK_FILE, (self.proj / ".git" / "info" / "exclude").read_text().splitlines())
+        self.assertIn(cell.TASK_FILE, cell.global_git_ignore().read_text().splitlines())
+        self.assertEqual(subprocess.run(["git", "-C", str(self.proj), "status", "--porcelain"],
+                                        capture_output=True, text=True).stdout, "")
+
+        # Refuses overwrite while open items remain unless --force
+        with self.assertRaises(cell.CellError):
+            self._task("set", ["Other goal"])
+
+        # Add + done + show
+        self._task("add", ["Update docs"])
+        self._task("done", ["1"])
+        _, shown = self._task("show")
+        self.assertIn("1/3 done", shown)
+        self.assertIn("next: Write tests", shown)
+
+        # Hook output includes compaction/clear banners and progress
+        compact_out = cell.task_hook_output(self.proj, source="compact")
+        self.assertIn("CONTEXT WAS JUST COMPACTED", compact_out)
+        self.assertIn("1/3 done (2 remaining)", compact_out)
+        self.assertIn("Write tests", compact_out)
+        clear_out = cell.task_hook_output(self.proj, source="clear")
+        self.assertIn("CONTEXT WAS JUST CLEARED", clear_out)
+
+        # planned_settings always wires SessionStart task hook without dropping user hooks
+        plan = cell.build_plan(self.cfg, "max", self.proj)
+        self.cfg["hooks"] = {"session_start": "echo user-hook"}
+        new_s, _ = cell.planned_settings(plan, self.cfg, {}, {})
+        ss_cmds = [h["command"] for e in new_s["hooks"]["SessionStart"] for h in e["hooks"]]
+        self.assertIn("echo user-hook", ss_cmds)
+        self.assertTrue(any(" task hook" in c for c in ss_cmds), ss_cmds)
+
+        # Clear asks first unless -y
+        rc_no, _ = self._task("clear", yes=False)
+        self.assertEqual(rc_no, 1)
+        self.assertTrue(p.is_file())
+        rc_yes, _ = self._task("clear", yes=True)
+        self.assertEqual(rc_yes, 0)
+        self.assertFalse(p.exists())
+
+    def test_loop_runs_fresh_rounds_until_done_and_guards_blocked_and_stall(self):
+        # Fake claude that records every invocation's argv and checks off 1 item per round
+        calls_log = self.tmp / "loop_calls.jsonl"
+        fake_claude = self.tmp / "bin" / "claude"
+        fake_claude.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, re, sys\n"
+            f"with open({str(calls_log)!r}, 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "mode = os.environ.get('LOOP_TEST_MODE', 'step')\n"
+            "p = pathlib.Path('.cell-task.md')\n"
+            "txt = p.read_text()\n"
+            "if mode == 'step':\n"
+            "    txt = re.sub(r'^- \\[ \\]', '- [x]', txt, count=1, flags=re.M)\n"
+            "    p.write_text(txt)\n"
+            "elif mode == 'block':\n"
+            "    p.write_text(txt + '\\nBLOCKED: need API credentials\\n')\n"
+            "print('round ok')\n"
+        )
+        fake_claude.chmod(0o755)
+        self.addCleanup(lambda: os.environ.pop("LOOP_TEST_MODE", None))
+
+        # 1. Dry-run writes task and prints plan without invoking claude
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cell.cmd_loop(Namespace(target=["max", "Build X"], step=["Step A", "Step B"], max_runs=5,
+                                         delay=0, model=None, api_key=None, reset=False, dry_run=True), self.cfg)
+        self.assertEqual(rc, 0)
+        self.assertIn("round 1/5", buf.getvalue())
+        self.assertFalse(calls_log.exists())
+
+        # 2. Normal multi-round loop completes both steps in 2 fresh contexts (no --continue / --resume)
+        os.environ["LOOP_TEST_MODE"] = "step"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cell.cmd_loop(Namespace(target=["max"], step=None, max_runs=5, delay=0, model=None,
+                                         api_key=None, reset=False, dry_run=False), self.cfg)
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("loop complete: all 2/2 items done", buf.getvalue())
+        invocations = [json.loads(ln) for ln in calls_log.read_text().splitlines()]
+        self.assertEqual(len(invocations), 2)
+        for argv in invocations:
+            self.assertIn("-p", argv)
+            self.assertNotIn("--continue", argv)
+            self.assertNotIn("--resume", argv)
+
+        # 3. Refuses overwrite when open items exist unless --reset, then stops immediately on BLOCKED:
+        self._task("set", ["Blocked task"], step=["Step 1"], force=True)
+        with self.assertRaises(cell.CellError):
+            cell.cmd_loop(Namespace(target=["max", "Another"], step=None, max_runs=3, delay=0, model=None,
+                                    api_key=None, reset=False, dry_run=True), self.cfg)
+        os.environ["LOOP_TEST_MODE"] = "block"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cell.cmd_loop(Namespace(target=["max"], step=None, max_runs=5, delay=0, model=None,
+                                         api_key=None, reset=False, dry_run=False), self.cfg)
+        self.assertEqual(rc, 2)
+        self.assertIn("need API credentials", buf.getvalue())
+
+        # 4. Stall guard stops after 2 unchanged rounds (exit 3)
+        self._task("set", ["Stall task"], step=["Step 1"], force=True)
+        os.environ["LOOP_TEST_MODE"] = "stall"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cell.cmd_loop(Namespace(target=["max"], step=None, max_runs=5, delay=0, model=None,
+                                         api_key=None, reset=False, dry_run=False), self.cfg)
+        self.assertEqual(rc, 3)
+        self.assertIn("did not change for 2 rounds", buf.getvalue())
+
+
 

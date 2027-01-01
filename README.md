@@ -222,6 +222,8 @@ cell hooks [list|set|remove|import]
 cell templates [list|show]           personas: coding, assistant, devops + ~/.config/cell/templates/*.md
 cell voice [speak|stop|hotkey|listen|transcribe|setup]
                                      read answers aloud (with global hotkey), speak prompts, transcribe voice notes
+cell task [show|set|add|done|clear]  live folder task board (.cell-task.md, git-excluded), re-injected on start/clear/compact
+cell loop [n] [GOAL...] [-n N]       run 1 unchecked .cell-task.md step per fresh 0%-context round until done
 cell arm [web|do|tree|look|click|move|drag|scroll|type|key|find|windows|focus|close|open|wait|on|off|log|setup]
                                      the agent's eyes and hands on the desktop and browser (cell arm ACTION -h)
 cell sessions [n] [--all] [-n N]     sessions in this folder with titles; type a number to open

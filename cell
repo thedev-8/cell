@@ -66,8 +66,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.15.1"
-WHATS_NEW = "Built-in Strata local provider (port 18500, auto context window, telemetry off), Antigravity statusline with 5h/7d quota, and cell learn use agy"
+VERSION = "2.16.0"
+WHATS_NEW = "Never-forget task board & fresh-context loop (cell task / cell loop) with auto SessionStart/compact re-injection, Strata tok/s + electricity status bar, and unified per-folder memory"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -461,6 +461,7 @@ PERSONAS = {
 
 SETTINGS_FILE = "settings.json"
 META_FILE = ".cell.toml"
+TASK_FILE = ".cell-task.md"
 GIT_EXCLUDE_LINE = ".*-env-*/"
 
 
@@ -1452,6 +1453,13 @@ def planned_settings(plan, cfg, existing: dict, meta: dict):
         ev = camel(key)
         hooks[ev] = [{"matcher": "", "hooks": [{"type": "command", "command": cmd}]}]
         managed_hooks.append(ev)
+    # Always attach cell's SessionStart task-board hook (prints 0 bytes when no .cell-task.md exists)
+    tcmd = task_hook_command()
+    ss = [e for e in (hooks.get("SessionStart") or [])
+          if not (isinstance(e, dict) and any(" task hook" in str(h.get("command") or "")
+                                              for h in (e.get("hooks") or []) if isinstance(h, dict)))]
+    ss.append({"matcher": "", "hooks": [{"type": "command", "command": tcmd}]})
+    hooks["SessionStart"] = ss
     if hooks:
         s["hooks"] = hooks
     else:
@@ -2647,10 +2655,14 @@ def write_instance(plan, cfg, cwd: Path):
         ensure_howto_skill()
         refresh_arm_skill()
         refresh_voice_skill()
+        refresh_task_skill()
     copied = copy_seed(plan)
     if plan["rt"].get("config") == "claude":
         refresh_arm_skill(env_dir)
         refresh_voice_skill(env_dir)
+        refresh_task_skill(env_dir)
+    if (cwd / TASK_FILE).exists():
+        git_exclude_task(cwd)
     git_exclude_persona(cwd, plan["rt"])
     write_persona(plan)
     runtimes = get_runtimes(cfg)
@@ -5139,6 +5151,479 @@ def ensure_howto_skill():
 
 
 # --------------------------------------------------------------------------
+# Never-forget task board (.cell-task.md) & fresh-context loop (cell task / cell loop)
+# --------------------------------------------------------------------------
+
+TASK_SKILL = f"""\
+---
+name: task
+description: Maintain this folder's live task board ({TASK_FILE}) so long tasks never lose track across /clear, context compaction, or fresh-context loop rounds. Use when the user types /task or starts a multi-step job.
+---
+<!-- managed by cell -->
+
+# Folder Task Board (`{TASK_FILE}`)
+
+Use `{TASK_FILE}` in the current project folder as the single source of truth for multi-step work:
+- Keep it short and clear (under ~2 KB):
+  - `## Goal`: 1-2 sentences defining what done looks like.
+  - `## Checklist`: `- [ ]` open, `- [>]` in progress, `- [x]` done.
+  - `## Notes & Decisions`: key file paths, ports, constraints, or findings.
+  - `## Last Check`: what was verified and what comes next.
+- Update `{TASK_FILE}` whenever you finish a step.
+- If you cannot proceed without user input or approval, add a line starting with `BLOCKED: <reason>`.
+- `cell` automatically re-injects `{TASK_FILE}` on startup, `/clear`, and after context compaction.
+- CLI shortcuts: `cell task` (view), `cell task set "goal" -s "step 1"`, `cell task add "step"`, `cell task done N`, `cell loop <blueprint>` (fresh-context auto-loop).
+"""
+
+
+def task_path(cwd: Path = None) -> Path:
+    return (cwd or Path.cwd()) / TASK_FILE
+
+
+def task_hook_command() -> str:
+    argv = [sys.executable, str(Path(__file__).resolve()), "task", "hook"]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+
+
+def git_exclude_task(cwd: Path):
+    """Keep .cell-task.md out of git (both global ignore and local repo exclude)."""
+    if not which("git"):
+        return
+    repo = git_repo(cwd)
+    try:
+        _append_line(global_git_ignore(), TASK_FILE, "# cell: per-folder live task board (personal), never committed")
+        if repo:
+            _append_line(repo[1], TASK_FILE, "# cell: per-folder live task board (personal)")
+    except OSError as e:
+        warn(f"could not keep {TASK_FILE} out of git: {e}")
+
+
+def write_task_skill() -> Path:
+    p = seed_dir("claude") / "skills" / "task" / "SKILL.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(TASK_SKILL, encoding="utf-8")
+    return p
+
+
+def ensure_task_skill():
+    d = seed_dir("claude") / "skills" / "task"
+    if d.exists():
+        return
+    try:
+        write_task_skill()
+    except OSError:
+        return
+
+
+def refresh_task_skill(env_dir=None):
+    seed = seed_dir("claude") / "skills" / "task" / "SKILL.md"
+    try:
+        if not seed.is_file():
+            return
+        text = seed.read_text(encoding="utf-8")
+        if env_dir is None:
+            if text != TASK_SKILL and "<!-- managed by cell -->" in text:
+                write_task_skill()
+            return
+        copy = Path(env_dir) / "skills" / "task" / "SKILL.md"
+        if copy.is_file():
+            mine = copy.read_text(encoding="utf-8")
+            if mine != text and "<!-- managed by cell -->" in mine:
+                copy.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+_TASK_ITEM_RE = re.compile(r"^(\s*[-*]\s*)\[([ xX>])\](\s+)(.+?)\s*$")
+_TASK_BLOCKED_RE = re.compile(r"^\s*BLOCKED:\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def parse_task(text: str) -> dict:
+    goal_lines = []
+    items = []
+    blocked = []
+    section = ""
+    for line_no, raw in enumerate(text.splitlines()):
+        stripped = raw.strip()
+        if stripped.startswith("## "):
+            section = stripped[3:].strip().lower()
+            continue
+        if stripped.startswith("# "):
+            section = ""
+            continue
+        mb = _TASK_BLOCKED_RE.match(raw)
+        if mb:
+            blocked.append(mb.group(1).strip())
+        mi = _TASK_ITEM_RE.match(raw)
+        if mi:
+            mark = mi.group(2)
+            state = "done" if mark in ("x", "X") else ("doing" if mark == ">" else "todo")
+            items.append({"index": len(items) + 1, "state": state, "text": mi.group(4).strip(), "line": line_no})
+        elif section == "goal" and stripped:
+            goal_lines.append(stripped)
+    done = sum(1 for it in items if it["state"] == "done")
+    open_items = [it for it in items if it["state"] != "done"]
+    doing = [it for it in open_items if it["state"] == "doing"]
+    nxt = doing[0] if doing else (open_items[0] if open_items else None)
+    return {
+        "goal": " ".join(goal_lines).strip(),
+        "items": items,
+        "done": done,
+        "open": len(open_items),
+        "total": len(items),
+        "blocked": blocked,
+        "next_item": nxt,
+    }
+
+
+def render_task(goal: str, steps: list = None) -> str:
+    clean_steps = [s.strip() for s in (steps or []) if str(s).strip()]
+    if not clean_steps:
+        clean_steps = ["Break down the goal into concrete checklist steps and complete step 1"]
+    checklist = "\n".join(f"- [ ] {s}" for s in clean_steps)
+    return (
+        f"# Task\n\n"
+        f"## Goal\n{goal.strip()}\n\n"
+        f"## Checklist\n{checklist}\n\n"
+        f"## Notes & Decisions\n- (record key file paths, constraints, or decisions here)\n\n"
+        f"## Last Check\n- (record what was tested and what comes next)\n"
+    )
+
+
+def task_hook_output(cwd: Path, source: str = "") -> str:
+    p = task_path(cwd)
+    if not p.is_file():
+        return ""
+    try:
+        raw = p.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not raw:
+        return ""
+    info = parse_task(raw)
+    lines = [f"=== ACTIVE FOLDER TASK ({TASK_FILE}) ==="]
+    src = (source or "").strip().lower()
+    if src == "compact":
+        lines.append("CONTEXT WAS JUST COMPACTED — re-anchor on this task board before continuing.")
+    elif src == "clear":
+        lines.append("CONTEXT WAS JUST CLEARED — resume cleanly from the next open item below.")
+    if info["total"]:
+        prog = f"Progress: {info['done']}/{info['total']} done ({info['open']} remaining)."
+        if info["next_item"]:
+            prog += f" Next: {info['next_item']['text']}"
+        lines.append(prog)
+    if info["blocked"]:
+        lines.append("BLOCKED: " + "; ".join(info["blocked"]))
+    lines.append(
+        f"Keep `{TASK_FILE}` updated as you work (mark finished items `- [x]`, add key paths/decisions under "
+        f"`## Notes & Decisions`, and record verification under `## Last Check`; write `BLOCKED: <reason>` if stuck)."
+    )
+    body = raw
+    if len(body) > 5000:
+        body = body[:5000].rstrip() + f"\n\n... (truncated: read {TASK_FILE} directly for the rest)"
+    lines.append("")
+    lines.append(body)
+    return "\n".join(lines)
+
+
+def _task_add_step(p: Path, step: str) -> int:
+    step = step.strip()
+    if not step:
+        raise CellError("step text cannot be empty")
+    if not p.is_file():
+        p.write_text(render_task(step, [step]), encoding="utf-8")
+        return 1
+    text = p.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    insert_at = None
+    in_checklist = False
+    for idx, raw in enumerate(lines):
+        st = raw.strip()
+        if st.startswith("## "):
+            if in_checklist:
+                insert_at = idx
+                break
+            in_checklist = st[3:].strip().lower() == "checklist"
+        elif in_checklist and _TASK_ITEM_RE.match(raw):
+            insert_at = idx + 1
+    if insert_at is None:
+        if in_checklist:
+            lines.append(f"- [ ] {step}")
+        else:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines += ["## Checklist", f"- [ ] {step}"]
+    else:
+        while insert_at > 0 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines.insert(insert_at, f"- [ ] {step}")
+    new_text = "\n".join(lines).rstrip() + "\n"
+    p.write_text(new_text, encoding="utf-8")
+    return parse_task(new_text)["total"]
+
+
+def _task_mark_done(p: Path, nums: list) -> list:
+    if not p.is_file():
+        raise CellError(f"no {TASK_FILE} in this folder — create one with: cell task set \"your goal\"")
+    text = p.read_text(encoding="utf-8")
+    info = parse_task(text)
+    if not info["items"]:
+        raise CellError(f"{TASK_FILE} has no checklist items (- [ ] ...)")
+    lines = text.splitlines()
+    marked = []
+    for raw_n in nums:
+        try:
+            n = int(raw_n)
+        except ValueError:
+            raise CellError(f"'{raw_n}' is not a checklist item number (1..{info['total']})")
+        if n < 1 or n > info["total"]:
+            raise CellError(f"item {n} out of range (valid: 1..{info['total']})")
+        item = info["items"][n - 1]
+        m = _TASK_ITEM_RE.match(lines[item["line"]])
+        if m:
+            lines[item["line"]] = f"{m.group(1)}[x]{m.group(3)}{m.group(4)}"
+            marked.append((n, item["text"]))
+    p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return marked
+
+
+def cmd_task(args, cfg):
+    action = args.action or "show"
+    cwd = Path.cwd()
+    p = task_path(cwd)
+
+    if action == "hook":
+        hook_cwd = cwd
+        source = ""
+        if not sys.stdin.isatty():
+            try:
+                raw_in = sys.stdin.read()
+                if raw_in.strip():
+                    ev = json.loads(raw_in)
+                    if isinstance(ev, dict):
+                        if ev.get("cwd"):
+                            hook_cwd = Path(str(ev["cwd"]))
+                        source = str(ev.get("source") or "")
+            except (OSError, ValueError):
+                pass
+        if os.environ.get("CLAUDE_PROJECT_DIR") and hook_cwd == cwd:
+            hook_cwd = Path(os.environ["CLAUDE_PROJECT_DIR"])
+        out = task_hook_output(hook_cwd, source=source)
+        if out:
+            print(out)
+        return 0
+
+    if action == "show":
+        if not p.is_file():
+            print(f"no {TASK_FILE} in this folder.")
+            print('create one:  cell task set "your goal" -s "step 1" -s "step 2"')
+            print('or run:      cell loop qwen "your goal"')
+            return 0
+        raw = p.read_text(encoding="utf-8")
+        info = parse_task(raw)
+        print(f"task file  {p}")
+        print(f"progress   {info['done']}/{info['total']} done"
+              + (f" · next: {info['next_item']['text']}" if info["next_item"] else " · all done"))
+        if info["blocked"]:
+            print(f"blocked    {'; '.join(info['blocked'])}")
+        print()
+        print(raw.rstrip())
+        return 0
+
+    if action == "set":
+        goal = " ".join(args.text or []).strip()
+        if not goal:
+            raise CellError('give a goal: cell task set "your goal" -s "step 1" -s "step 2"')
+        if p.is_file() and not args.force:
+            cur = parse_task(p.read_text(encoding="utf-8"))
+            if cur["open"] > 0:
+                raise CellError(
+                    f"{TASK_FILE} already has {cur['open']} open item(s). "
+                    f"View it with 'cell task', add a step with 'cell task add \"...\"', "
+                    f"or overwrite with: cell task set --force \"{goal}\""
+                )
+        git_exclude_task(cwd)
+        p.write_text(render_task(goal, args.step), encoding="utf-8")
+        ensure_task_skill()
+        info = parse_task(p.read_text(encoding="utf-8"))
+        print(f"wrote {p} ({info['total']} step(s), kept out of git)")
+        print("next: run your agent normally (e.g. 'cell qwen') or auto-loop with 'cell loop qwen'")
+        return 0
+
+    if action == "add":
+        step = " ".join(args.text or []).strip()
+        if not step:
+            raise CellError('give a step: cell task add "step description"')
+        git_exclude_task(cwd)
+        n = _task_add_step(p, step)
+        ensure_task_skill()
+        print(f"added step #{n} to {p}")
+        return 0
+
+    if action == "done":
+        if not args.text:
+            raise CellError("give item number(s): cell task done 1   (see numbers with 'cell task')")
+        marked = _task_mark_done(p, args.text)
+        for n, txt in marked:
+            print(f"done #{n}: {txt}")
+        return 0
+
+    if action == "clear":
+        if not p.is_file():
+            print(f"no {TASK_FILE} in this folder")
+            return 0
+        print(f"  remove: {p}")
+        print("  untouched: project files, env dirs, and folder memory")
+        if not confirm(f"Delete {TASK_FILE}?", args.yes):
+            print("nothing deleted")
+            return 1
+        p.unlink()
+        print(f"removed {p}")
+        return 0
+
+    raise CellError(f"unknown task action '{action}'")
+
+
+def _loop_round_prompt(round_num: int, max_runs: int, info: dict) -> str:
+    nxt = info.get("next_item")
+    focus = f"Next unchecked item: {nxt['text']}" if nxt else f"Check {TASK_FILE} for any remaining work."
+    return (
+        f"You are running cell loop round {round_num}/{max_runs} in a fresh, empty context window.\n"
+        f"1. Read `{TASK_FILE}` in this folder first — it is the single source of truth for this task.\n"
+        f"2. Current progress: {info['done']}/{info['total']} done. {focus}\n"
+        f"3. If the checklist only contains a breakdown placeholder, replace it with small concrete `- [ ]` steps first, "
+        f"then complete step 1.\n"
+        f"4. Complete ONLY the next single unchecked item thoroughly and verify it (run tests or checks).\n"
+        f"5. Before finishing, update `{TASK_FILE}`: change finished step(s) from `- [ ]` to `- [x]`, record key file "
+        f"paths and decisions under `## Notes & Decisions`, and record verification results under `## Last Check`.\n"
+        f"6. If you cannot continue without user input or approval, add a line `BLOCKED: <reason>` to `{TASK_FILE}` "
+        f"and stop immediately.\n"
+        f"7. Stop after finishing and recording this step so the next step starts in a fresh context window."
+    )
+
+
+def _pick_loop_target(cfg, raw_args: list, cwd: Path):
+    """Split optional leading blueprint name from goal words."""
+    bps = cfg.get("blueprints") or {}
+    if raw_args:
+        first = raw_args[0]
+        try:
+            bp = resolve_blueprint(cfg, first)
+            return bp, " ".join(raw_args[1:]).strip()
+        except CellError:
+            pass
+    # No explicit blueprint: use last-used env in cwd or sole blueprint in config
+    insts = [i for i in find_instances(cwd, get_runtimes(cfg)) if i["name"] in bps]
+    if len(insts) == 1:
+        return insts[0]["name"], " ".join(raw_args).strip()
+    if len(bps) == 1:
+        return next(iter(bps)), " ".join(raw_args).strip()
+    known = ", ".join(sorted(bps)) or "none yet (cell add NAME)"
+    raise CellError(f"name which blueprint to loop: cell loop <blueprint> [\"goal\"]\n  blueprints: {known}")
+
+
+def cmd_loop(args, cfg):
+    """Run an agent in fresh 0%-context rounds against .cell-task.md until every checklist item is done."""
+    cwd = Path.cwd()
+    max_runs = int(args.max_runs)
+    if max_runs < 1:
+        raise CellError("--max-runs must be at least 1")
+    delay = max(0.0, float(args.delay))
+    name, goal = _pick_loop_target(cfg, list(args.target or []), cwd)
+
+    plan = build_plan(cfg, name, cwd, api_key_flag=args.api_key)
+    if plan["fatal"]:
+        raise CellError(plan["fatal"])
+    binary = plan["rt"]["binary"]
+    if not args.dry_run and not which(binary):
+        raise CellError(f"'{binary}' is not installed or not in PATH. "
+                        f"Try: cell runtime install {plan['runtime']}")
+
+    p = task_path(cwd)
+    if goal:
+        if p.is_file() and not args.reset:
+            cur = parse_task(p.read_text(encoding="utf-8"))
+            if cur["open"] > 0:
+                raise CellError(
+                    f"{TASK_FILE} already has {cur['open']} open item(s). "
+                    f"Resume it with: cell loop {name}\n"
+                    f"Or replace it with: cell loop {name} --reset \"{goal}\""
+                )
+        git_exclude_task(cwd)
+        p.write_text(render_task(goal, args.step), encoding="utf-8")
+        ensure_task_skill()
+        print(f"created {p} (kept out of git)")
+    elif not p.is_file():
+        raise CellError(
+            f"no {TASK_FILE} in this folder.\n"
+            f"Start one with: cell loop {name} \"your goal\" -s \"step 1\" -s \"step 2\"\n"
+            f"Or create it first: cell task set \"your goal\""
+        )
+    else:
+        git_exclude_task(cwd)
+
+    stalls = 0
+    for rnd in range(1, max_runs + 1):
+        before_raw = p.read_text(encoding="utf-8")
+        info = parse_task(before_raw)
+        if info["blocked"]:
+            print(f"loop stopped (BLOCKED): {'; '.join(info['blocked'])}")
+            return 2
+        if info["total"] > 0 and info["open"] == 0:
+            print(f"loop complete: all {info['done']}/{info['total']} items done")
+            return 0
+
+        prompt = _loop_round_prompt(rnd, max_runs, info)
+        plan = build_plan(cfg, name, cwd, api_key_flag=args.api_key)
+        if not args.dry_run:
+            write_instance(plan, cfg, cwd)
+            ensure_plugins(plan, cfg)
+        extra = []
+        p_arg = prompt
+        if not plan["rt"].get("prompt_flag"):
+            extra.append(prompt)
+            p_arg = None
+        cmd, env = launch_command(plan, prompt=p_arg, model=args.model, extra=extra or None)
+        nxt_label = info["next_item"]["text"] if info["next_item"] else "continue"
+        print(f"\n=== cell loop: round {rnd}/{max_runs} · {name} · {info['done']}/{info['total']} done · next: {nxt_label} ===")
+        if args.dry_run:
+            print(f"command: {shlex.join(cmd)}")
+            print(f"task:    {p}")
+            return 0
+
+        sys.stdout.flush()
+        rc = run_and_wait(cmd, env)
+        if rc != 0:
+            print(f"loop stopped: '{name}' exited with code {rc} (progress saved in {TASK_FILE})")
+            return rc
+
+        if not p.is_file():
+            print(f"loop stopped: {TASK_FILE} was removed")
+            return 0
+        after_raw = p.read_text(encoding="utf-8")
+        after = parse_task(after_raw)
+        if after["blocked"]:
+            print(f"loop stopped (BLOCKED): {'; '.join(after['blocked'])}")
+            return 2
+        if after["total"] > 0 and after["open"] == 0:
+            print(f"loop complete: all {after['done']}/{after['total']} items done")
+            return 0
+        if after_raw == before_raw:
+            stalls += 1
+            if stalls >= 2:
+                print(f"loop stopped: {TASK_FILE} did not change for 2 rounds in a row (check {TASK_FILE} or resume with: cell loop {name})")
+                return 3
+        else:
+            stalls = 0
+        if rnd < max_runs and delay > 0:
+            time.sleep(delay)
+
+    final = parse_task(p.read_text(encoding="utf-8"))
+    print(f"loop reached max runs ({max_runs}): {final['done']}/{final['total']} done. Resume anytime with: cell loop {name}")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Built-in beginner guide: cell howto [topic]  (aliases: cell /howto, cell guide)
 # --------------------------------------------------------------------------
 
@@ -5356,6 +5841,18 @@ Voice input & read-aloud (cell voice):
     cell max --voice                    speak your opening prompt before launch
     cell voice listen --copy            dictate and copy text to clipboard
     cell voice transcribe note.ogg      transcribe audio files (or use /voice in chat)
+
+Never-forget task board & fresh-context loop (cell task / cell loop):
+  Keep multi-step work in .cell-task.md (kept out of git) so agents never lose
+  track after /clear or context compaction, or grind big jobs in fresh 0%
+  context rounds:
+    cell task set "Build X" -s "step 1" -s "step 2"
+    cell task                           check progress and next open step
+    cell task add "step 3"              append a checklist item
+    cell task done 1                    mark item #1 done
+    cell task clear                     remove .cell-task.md (asks first)
+    cell loop qwen                      run 1 step per fresh context until done
+    cell loop qwen "Build X" --max-runs 12
 
 Search past chats inside a chat (/recall):
   Type '/recall' or ask "check my earlier chat about X" — the agent searches
@@ -15801,6 +16298,30 @@ def build_parser():
     sp.add_argument("--port", type=int, default=UI_PORT, metavar="N", help=f"port on 127.0.0.1 (default {UI_PORT})")
     sp.add_argument("--no-open", action="store_true", help="print the link, do not start a browser")
 
+    sp = sub.add_parser("task", help="live folder task board (.cell-task.md), re-injected on start/clear/compact",
+                        description="Keeps a small per-folder task board (.cell-task.md, never committed to git). "
+                                    "Claude Code envs automatically re-inject it on startup, /clear, and after "
+                                    "context compaction so local/small-context models never forget the plan.")
+    sp.add_argument("action", nargs="?", choices=["show", "set", "add", "done", "clear", "hook"],
+                    help="show (default) | set \"GOAL\" | add \"STEP\" | done N… | clear [-y]")
+    sp.add_argument("text", nargs="*", help="goal text (set), step text (add), or item numbers (done)")
+    sp.add_argument("-s", "--step", action="append", metavar="STEP", help="set: checklist step (repeatable)")
+    sp.add_argument("--force", action="store_true", help="set: overwrite an existing task with open items")
+    sp.add_argument("-y", "--yes", action="store_true", help="clear: delete without asking")
+
+    sp = sub.add_parser("loop", help="run an agent in fresh 0%%-context rounds against .cell-task.md until done",
+                        description="Runs one unchecked item of .cell-task.md per fresh context session, stopping "
+                                    "automatically when all items are [x], on BLOCKED:, on stall, or at --max-runs.")
+    sp.add_argument("target", nargs="*", metavar="BLUEPRINT [GOAL...]",
+                    help="blueprint name (e.g. qwen) and optional goal to create .cell-task.md")
+    sp.add_argument("-s", "--step", action="append", metavar="STEP", help="initial checklist step when creating a task (repeatable)")
+    sp.add_argument("-n", "--max-runs", type=int, default=10, metavar="N", help="maximum fresh rounds (default 10)")
+    sp.add_argument("--delay", type=float, default=1.0, metavar="S", help="seconds between rounds (default 1)")
+    sp.add_argument("-m", "--model", help="model override for every round")
+    sp.add_argument("--api-key", help="API key override for this loop")
+    sp.add_argument("--reset", action="store_true", help="replace an existing open .cell-task.md with the new goal")
+    sp.add_argument("--dry-run", action="store_true", help="print round 1 command and exit without running")
+
     sp = sub.add_parser("howto", help="plain-English guide to cell (aliases: /howto, guide)")
     sp.add_argument("topic", nargs="?", help="start | daily | memory | keys | tools | safety | tips | all")
 
@@ -15829,6 +16350,7 @@ COMMANDS = {
     "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "howto": cmd_howto,
     "update": cmd_update, "hook-bridge": cmd_hook_bridge, "statusline": cmd_statusline,
     "mcp": cmd_mcp, "usage": cmd_usage, "switch": cmd_switch, "ui": cmd_ui,
+    "task": cmd_task, "loop": cmd_loop,
 }
 
 
