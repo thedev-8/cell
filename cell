@@ -5292,7 +5292,7 @@ _HARNESS_WAIT_CALLS = {
 }
 _HARNESS_RAND_CALLS = {"uniform", "randint", "randrange", "gauss", "random"}
 _HARNESS_LOG_CALLS = {"debug", "info", "warning", "warn", "error", "print"}
-_HARNESS_STOP_NAMES = {"event", "stop", "cancel", "shutdown", "abort", "done", "closed", "quit"}
+_HARNESS_STOP_NAMES = {"stop_event", "cancel_event", "shutdown_event", "stop_flag", "exit_event"}
 _HARNESS_DEAD_SKIP = {
     "main", "setUp", "tearDown", "setUpClass", "tearDownClass",
     "do_GET", "do_POST", "do_PUT", "do_DELETE", "log_message",
@@ -5519,15 +5519,20 @@ def harness_dead_symbols(pkg_dir: Path, project_root: Path = None) -> list:
                         if not mn.startswith("__") and mn not in _HARNESS_DEAD_SKIP:
                             defs.append((pf.name, item.lineno, mn))
 
-    # Also scan project tests/ and sibling test_*.py so tested public APIs count as used
+    # Also scan project tests/ that actually reference this package so unrelated old tests
+    # for another package don't mask dead methods here.
     roots = []
     if project_root and project_root.is_dir():
         if (project_root / "tests").is_dir():
             roots.extend((project_root / "tests").rglob("*.py"))
         roots.extend(project_root.glob("test_*.py"))
+    pkg_token = pkg_dir.name
     for tf in roots[:200]:
         try:
-            _collect_refs(ast.parse(tf.read_text(encoding="utf-8", errors="replace"), filename=str(tf)))
+            tsrc = tf.read_text(encoding="utf-8", errors="replace")
+            if pkg_token not in tsrc:
+                continue
+            _collect_refs(ast.parse(tsrc, filename=str(tf)))
         except (OSError, SyntaxError):
             continue
 
@@ -5566,12 +5571,14 @@ def harness_check_files(files: list, project_root: Path = None) -> dict:
 
     missing_tests = ""
     if code_files and not test_files:
-        # Check if a matching test file already exists in project_root/tests/
+        # Check if a matching test file for this package/module already exists in project_root/tests/
         has_matching = False
         if project_root and (project_root / "tests").is_dir():
-            pkg_names = {p.parent.name for p in code_files} | {p.stem for p in code_files}
+            pkg_tokens = {p.parent.name.lower() for p in code_files if p.parent != project_root.resolve()}
+            exact_tests = {f"test_{p.stem.lower()}.py" for p in code_files} | {f"{p.stem.lower()}_test.py" for p in code_files}
             for tf in (project_root / "tests").rglob("*.py"):
-                if any(pn.lower() in tf.name.lower() for pn in pkg_names if len(pn) >= 3):
+                tlow = tf.name.lower()
+                if tlow in exact_tests or any(pt in tlow for pt in pkg_tokens if len(pt) >= 3):
                     has_matching = True
                     break
         if not has_matching:
