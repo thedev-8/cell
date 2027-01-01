@@ -1915,7 +1915,8 @@ class BuiltInRuntimeTests(FakeHome):
         self.assertEqual(providers["strata"]["base_url"], "http://localhost:18500")
         self.assertEqual(providers["strata"]["key_env"], "STRATA_API_KEY")
 
-        self.add("qwen", runtime="claude", provider="strata", model="qwen4-35b-a3b", permissions="bypass", persona=str(self.persona))
+        self.add("qwen", runtime="claude", provider="strata", model="qwen4-35b-a3b",
+                 permissions="bypass", persona=str(self.persona), login=False)
         # Without a stored key, build_plan warns instead of silently calling Anthropic
         plan_nokey = cell.build_plan(self.cfg, "qwen", self.proj)
         self.assertTrue(any("cell keys set strata" in w for w in plan_nokey["warnings"]), plan_nokey["warnings"])
