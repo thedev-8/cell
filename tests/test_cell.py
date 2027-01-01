@@ -2833,7 +2833,7 @@ class StatusLineTests(unittest.TestCase):
             "live": {"state": "generating", "tok_s": 36.4},
             "requests": [{"decode_tok_s": 28.0}],
             "totals": {"prompt_ms": 10000.0, "decode_ms": 170000.0, "wrapup_ms": 0.0, "output_tokens": 5100},
-            "hardware": {"gpu_power": 50.0, "gpu_util": 98, "gpu_power_limit": 130.0, "cpu": 60.0},
+            "hardware": {"gpu_power": 50.0, "gpu_util": 98, "gpu_temp": 68, "gpu_power_limit": 130.0, "cpu": 60.0},
             "history": {"gpu_power": [6.4, 48.0, 52.0], "gpu_util": [99, 95, 100], "tok_s": [0.0, 34.0, 38.0], "cpu": [5.0, 58.0, 62.0]},
         }
         elec = {"usd_per_kwh": 0.116, "currency": "RM", "local_per_kwh": 0.484}
@@ -2854,13 +2854,17 @@ class StatusLineTests(unittest.TestCase):
             self.assertLess(stats["wh"], 7.0)
             plain = cell.format_statusline(payload, "qwen", color=False, local_stats=stats)
             self.assertIn("36.4 tok/s", plain)
+            self.assertIn("GPU 98% 68°C", plain)
+            self.assertIn("CPU 60%", plain)
             self.assertIn("Wh", plain)
             self.assertIn("~$0.000", plain)
             self.assertIn("(RM 0.00", plain)
 
-            # Narrow terminal keeps USD and drops local currency suffix
+            # Narrow terminal keeps compact GPU/CPU and USD, drops local currency suffix
             narrow = cell.format_statusline({**payload, "terminal_width": 70}, "qwen", color=False, local_stats=stats)
             self.assertIn("36.4 tok/s", narrow)
+            self.assertIn("G 98% 68°C", narrow)
+            self.assertIn("C 60%", narrow)
             self.assertIn("~$0.000", narrow)
             self.assertNotIn("(RM", narrow)
 

@@ -2463,6 +2463,10 @@ def compute_strata_stats(metrics: dict, payload: dict, elec_cfg: dict = None, *,
 
     wh = active_s * wall_w / 3600.0
     kwh = wh / 1000.0
+    gpu_util = float(hw["gpu_util"]) if isinstance(hw.get("gpu_util"), (int, float)) else None
+    gpu_temp = float(hw["gpu_temp"]) if isinstance(hw.get("gpu_temp"), (int, float)) else None
+    cpu_pct = float(hw["cpu"]) if isinstance(hw.get("cpu"), (int, float)) else None
+    cpu_temp = float(hw["cpu_temp"]) if isinstance(hw.get("cpu_temp"), (int, float)) else None
     return {
         "tok_s": tok_s,
         "live": is_live,
@@ -2472,7 +2476,21 @@ def compute_strata_stats(metrics: dict, payload: dict, elec_cfg: dict = None, *,
         "usd": kwh * usd_kwh,
         "local_cur": local_cur,
         "local_cost": kwh * local_kwh if local_cur and local_kwh > 0 else 0.0,
+        "gpu_util": gpu_util,
+        "gpu_temp": gpu_temp,
+        "cpu_pct": cpu_pct,
+        "cpu_temp": cpu_temp,
     }
+
+
+def _color_temp(label: str, temp_c: float, *, color: bool) -> str:
+    if not color:
+        return label
+    if temp_c >= 85:
+        return f"\x1b[38;2;255;123;102m{label}\x1b[0m"
+    if temp_c >= 75:
+        return f"\x1b[38;2;255;218;54m{label}\x1b[0m"
+    return label
 
 
 def format_statusline(payload: dict, name: str = "", *, color: bool = False, now=None, cached_quota=None,
@@ -2541,6 +2559,24 @@ def format_statusline(payload: dict, name: str = "", *, color: bool = False, now
         if isinstance(tok_s, (int, float)) and tok_s > 0:
             spd = f"{tok_s:.1f} tok/s"
             parts.append(f"\x1b[38;2;96;210;255m{spd}\x1b[0m" if color else spd)
+        gu, gt = local_stats.get("gpu_util"), local_stats.get("gpu_temp")
+        if isinstance(gu, (int, float)) or isinstance(gt, (int, float)):
+            gbits = []
+            if isinstance(gu, (int, float)):
+                gbits.append(f"{round(gu):.0f}%")
+            if isinstance(gt, (int, float)):
+                gbits.append(f"{round(gt):.0f}°C")
+            gtxt = ("G " if narrow else "GPU ") + " ".join(gbits)
+            parts.append(_color_temp(gtxt, float(gt), color=color) if isinstance(gt, (int, float)) else gtxt)
+        cu, ct = local_stats.get("cpu_pct"), local_stats.get("cpu_temp")
+        if isinstance(cu, (int, float)) or isinstance(ct, (int, float)):
+            cbits = []
+            if isinstance(cu, (int, float)):
+                cbits.append(f"{round(cu):.0f}%")
+            if isinstance(ct, (int, float)):
+                cbits.append(f"{round(ct):.0f}°C")
+            ctxt = ("C " if narrow else "CPU ") + " ".join(cbits)
+            parts.append(_color_temp(ctxt, float(ct), color=color) if isinstance(ct, (int, float)) else ctxt)
         wh = local_stats.get("wh")
         if isinstance(wh, (int, float)) and wh > 0:
             e_txt = _fmt_energy(float(wh))
