@@ -1908,33 +1908,68 @@ class BuiltInRuntimeTests(FakeHome):
         self.assertTrue(any("persona is not applied" in w for w in warned), "a persona nobody would read is said out loud")
 
     def test_strata_builtin_provider_isolates_and_disables_telemetry(self):
+        import http.server
+        import threading
+
         saved_strata = os.environ.pop("STRATA_API_KEY", None)
         self.addCleanup(lambda: os.environ.__setitem__("STRATA_API_KEY", saved_strata) if saved_strata is not None else os.environ.pop("STRATA_API_KEY", None))
         providers = cell.get_providers({})
         self.assertIn("strata", providers)
         self.assertEqual(providers["strata"]["base_url"], "http://localhost:18500")
         self.assertEqual(providers["strata"]["key_env"], "STRATA_API_KEY")
+        self.assertTrue(providers["strata"]["auto_context"])
+        self.assertFalse(cell._is_local_url("https://api.anthropic.com"))
+        self.assertTrue(cell._is_local_url("http://10.0.2.2:18500"))
+        self.assertEqual(cell.detect_model_context("https://api.anthropic.com", "qwen"), 0)
 
-        self.add("qwen", runtime="claude", provider="strata", model="qwen4-35b-a3b",
+        # Tiny offline fake Strata /v1/models server on 127.0.0.1:0
+        state = {"ctx": 131072, "hits": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                state["hits"] += 1
+                if self.headers.get("Authorization") != "Bearer not-a-real-strata-key":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps({"object": "list", "data": [
+                    {"id": "qwen4-35b-a3b-balanced", "context_length": state["ctx"]}
+                ]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        fake_url = f"http://127.0.0.1:{port}"
+
+        self.cfg.setdefault("providers", {})["strata"] = {"base_url": fake_url}
+        self.add("qwen", runtime="claude", provider="strata", model="qwen4-35b-a3b-balanced",
                  permissions="bypass", persona=str(self.persona), login=False)
         # Without a stored key, build_plan warns instead of silently calling Anthropic
         plan_nokey = cell.build_plan(self.cfg, "qwen", self.proj)
         self.assertTrue(any("cell keys set strata" in w for w in plan_nokey["warnings"]), plan_nokey["warnings"])
 
-        # With a stored key + custom VM base URL override, settings.json disables telemetry and launch drops ANTHROPIC_API_KEY
-        self.cfg.setdefault("providers", {})["strata"] = {"base_url": "http://10.0.2.2:18500"}
+        # With a stored key, auto-detects live context_length (131072) and disables telemetry
         self.cfg.setdefault("keys", {})["strata"] = "not-a-real-strata-key"
         os.environ["ANTHROPIC_API_KEY"] = "must-not-leak"
         plan = cell.build_plan(self.cfg, "qwen", self.proj)
         self.assertEqual(plan["warnings"], [])
-        self.assertEqual(plan["settings_env"]["ANTHROPIC_BASE_URL"], "http://10.0.2.2:18500")
-        self.assertEqual(plan["settings_env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "qwen4-35b-a3b")
+        self.assertEqual(plan["settings_env"]["ANTHROPIC_BASE_URL"], fake_url)
+        self.assertEqual(plan["settings_env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "qwen4-35b-a3b-balanced")
         self.assertEqual(plan["settings_env"]["DISABLE_TELEMETRY"], "1")
         self.assertEqual(plan["settings_env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertEqual(plan["settings_env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "131072")
         cell.write_instance(plan, self.cfg, self.proj)
         settings = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
-        self.assertEqual(settings["env"]["ANTHROPIC_BASE_URL"], "http://10.0.2.2:18500")
-        self.assertEqual(settings["env"]["DISABLE_TELEMETRY"], "1")
+        self.assertEqual(settings["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "131072")
         self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
         self.assertNotIn("not-a-real-strata-key", (self.proj / ".claude-env-qwen" / "settings.json").read_text())
         _, env = cell.launch_command(plan)
@@ -1942,6 +1977,37 @@ class BuiltInRuntimeTests(FakeHome):
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "not-a-real-strata-key")
         self.assertEqual(env["STRATA_API_KEY"], "not-a-real-strata-key")
         self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+        # When Strata's context changes (e.g. 262144), next launch updates automatically
+        state["ctx"] = 262144
+        plan2 = cell.build_plan(self.cfg, "qwen", self.proj)
+        cell.write_instance(plan2, self.cfg, self.proj)
+        settings2 = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertEqual(settings2["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "262144")
+
+        # When Strata is temporarily offline, the last detected context is preserved
+        srv.shutdown()
+        srv.server_close()
+        plan_off = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertNotIn("CLAUDE_CODE_MAX_CONTEXT_TOKENS", plan_off["settings_env"])
+        cell.write_instance(plan_off, self.cfg, self.proj)
+        settings_off = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertEqual(settings_off["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "262144")
+
+        # Explicit user pin overrides auto-detection without probing
+        hits_before = state["hits"]
+        self.cfg["providers"]["strata"]["env"] = {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536"}
+        plan_pin = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertEqual(plan_pin["settings_env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "65536")
+        self.assertEqual(state["hits"], hits_before)
+
+        # Switching the blueprint away from strata cleans up the managed context var
+        self.cfg["blueprints"]["qwen"]["provider"] = "anthropic"
+        self.cfg["blueprints"]["qwen"]["auth"] = "login"
+        plan_away = cell.build_plan(self.cfg, "qwen", self.proj)
+        cell.write_instance(plan_away, self.cfg, self.proj)
+        settings_away = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertNotIn("CLAUDE_CODE_MAX_CONTEXT_TOKENS", settings_away.get("env", {}))
 
 
 class McpTests(FakeHome):

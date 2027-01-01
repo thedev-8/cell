@@ -157,7 +157,7 @@ endpoints taken from each vendor's own Claude Code guide:
 | `openrouter` | `https://openrouter.ai/api` | `OPENROUTER_API_KEY` |
 | `qwen` | `https://coding-intl.dashscope.aliyuncs.com/apps/anthropic` | `DASHSCOPE_API_KEY` |
 | `ollama` | `http://localhost:11434` (no key) | — |
-| `strata` | `http://localhost:18500` (local Strata server, telemetry off) | `STRATA_API_KEY` |
+| `strata` | `http://localhost:18500` (local Strata server, auto context, telemetry off) | `STRATA_API_KEY` |
 | `kimi` | — (login inside the `kimi` runtime) | — |
 | `google` | — (login inside the `antigravity` or `gemini` runtime, or a Gemini API key there) | `GEMINI_API_KEY` |
 | `openai` | — (the `codex` runtime: ChatGPT login or key; also `kimi`, or a proxy) | `OPENAI_API_KEY` |
