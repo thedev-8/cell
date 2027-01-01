@@ -4006,5 +4006,22 @@ class TaskAndLoopTests(FakeHome):
         self.assertEqual(rc, 3)
         self.assertIn("did not change for 2 rounds", buf.getvalue())
 
+        # 5. CLI accepts flags in any order around blueprint/goal text (mixed argparse ordering)
+        old_argv = sys.argv
+        buf = io.StringIO()
+        try:
+            sys.argv = ["cell", "loop", "max", "--reset", "--max-runs", "4", "--dry-run", "Mixed order goal", "-s", "S1"]
+            with contextlib.redirect_stdout(buf):
+                rc = cell.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("Mixed order goal", (self.proj / cell.TASK_FILE).read_text())
+            sys.argv = ["cell", "task", "set", "--force", "Flag first goal", "-s", "S2"]
+            with contextlib.redirect_stdout(buf):
+                rc2 = cell.main()
+            self.assertEqual(rc2, 0)
+            self.assertIn("Flag first goal", (self.proj / cell.TASK_FILE).read_text())
+        finally:
+            sys.argv = old_argv
+
 
 

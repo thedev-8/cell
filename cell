@@ -16408,6 +16408,12 @@ def main():
     if args.cmd == "voice":                # 'transcribe --json FILE': argparse leaves FILE unparsed
         args.files = list(args.files or []) + [u for u in (unknown or []) if not u.startswith("-")]
         unknown = [u for u in (unknown or []) if u.startswith("-")]
+    elif args.cmd == "task":               # 'task set --force "goal"': allow flags anywhere around text
+        args.text = list(args.text or []) + [u for u in (unknown or []) if not u.startswith("-")]
+        unknown = [u for u in (unknown or []) if u.startswith("-")]
+    elif args.cmd == "loop":               # 'loop qwen --reset "goal"': allow flags anywhere around target/goal
+        args.target = list(args.target or []) + [u for u in (unknown or []) if not u.startswith("-")]
+        unknown = [u for u in (unknown or []) if u.startswith("-")]
     if args.cmd in ("arm", "mcp"):         # arm_argv / mcp_argv put text, keys and a command's own arguments after --
         args.tail, extra = extra or [], None
     if args.cmd in ("run", "show"):
