@@ -1290,6 +1290,86 @@ class SharedHomeRuntimeTests(FakeHome):
         self.assertIn("was not written by cell", said)
         self.assertEqual(mine.read_text(), "my own notes\n")
 
+    def test_all_blueprints_in_one_folder_share_one_memory_and_clean_preserves_it(self):
+        proj, max_env = self.project("sharedmem")
+        max_mem = max_env / "projects" / cell._claude_slug(proj) / "memory"
+        max_mem.mkdir(parents=True, exist_ok=True)
+        (max_mem / "MEMORY.md").write_text("- [Deploy](deploy.md) — prod runs on port 9000\n")
+        (max_mem / "deploy.md").write_text("# Deploy\nport 9000\n")
+
+        # Add a second claude blueprint (qwen) and agy in the same folder
+        self.cfg["blueprints"]["qwen"] = {
+            "runtime": "claude", "provider": "ollama", "model": "qwen4", "persona": str(self.persona),
+        }
+        self.add()
+        cell.write_instance(cell.build_plan(self.cfg, "qwen", proj), self.cfg, proj)
+        qwen_mem = proj / ".claude-env-qwen" / "projects" / cell._claude_slug(proj) / "memory"
+        self.assertTrue(qwen_mem.is_symlink(), "qwen links to this folder's single memory dir")
+        self.assertEqual(qwen_mem.resolve(), max_mem.resolve())
+        self.assertIn("port 9000", (qwen_mem / "MEMORY.md").read_text())
+
+        # Writing through qwen lands in the same memory dir and agy sees it without splitting
+        (qwen_mem / "qwen_note.md").write_text("# Qwen note\n")
+        with open(qwen_mem / "MEMORY.md", "a") as f:
+            f.write("- [Qwen](qwen_note.md) — added by qwen\n")
+        self.assertTrue((max_mem / "qwen_note.md").is_file())
+        agy_rules, _ = self.run_in(proj)
+        self.assertIn(f"`{max_mem}`", agy_rules.read_text())
+        self.assertIn("added by qwen", agy_rules.read_text())
+
+        # Another folder stays 100% isolated
+        other = self.home / "work" / "other_isolated"
+        other.mkdir(parents=True)
+        cell.write_instance(cell.build_plan(self.cfg, "qwen", other), self.cfg, other)
+        other_mem = other / ".claude-env-qwen" / "projects" / cell._claude_slug(other) / "memory"
+        self.assertFalse(other_mem.is_symlink())
+        self.assertFalse((other_mem / "MEMORY.md").exists())
+
+        # Pre-existing separate memories merge cleanly without losing lines
+        proj2, max2 = self.project("mergemem")
+        m2 = max2 / "projects" / cell._claude_slug(proj2) / "memory"
+        m2.mkdir(parents=True, exist_ok=True)
+        (m2 / "MEMORY.md").write_text("- [Old](old.md) — from max\n")
+        (m2 / "old.md").write_text("old fact\n")
+        q2_env = proj2 / ".claude-env-qwen"
+        q2_mem = q2_env / "projects" / cell._claude_slug(proj2) / "memory"
+        q2_mem.mkdir(parents=True, exist_ok=True)
+        (q2_env / ".cell.toml").write_text('name = "qwen"\nruntime = "claude"\n')
+        (q2_mem / "MEMORY.md").write_text("- [Old](old.md) — from max\n- [New](new.md) — from qwen\n")
+        (q2_mem / "new.md").write_text("new fact\n")
+        os.utime(m2 / "MEMORY.md", (time.time() + 10, time.time() + 10))
+        cell.write_instance(cell.build_plan(self.cfg, "qwen", proj2), self.cfg, proj2)
+        self.assertTrue(q2_mem.is_symlink())
+        self.assertEqual(q2_mem.resolve(), m2.resolve())
+        merged_idx = (m2 / "MEMORY.md").read_text()
+        self.assertIn("from max", merged_idx)
+        self.assertIn("from qwen", merged_idx)
+        self.assertEqual(merged_idx.count("from max"), 1)
+        self.assertEqual((m2 / "new.md").read_text(), "new fact\n")
+
+        # If agy started a folder first, qwen inherits agy's memory instead of creating a blank one
+        proj3 = self.home / "work" / "agyfirst"
+        self.run_in(proj3)
+        agy3_mem = proj3 / ".antigravity-env-agy" / "memory"
+        agy3_mem.mkdir(parents=True, exist_ok=True)
+        (agy3_mem / "MEMORY.md").write_text("- [Agy](agy.md) — saved first by agy\n")
+        cell.write_instance(cell.build_plan(self.cfg, "qwen", proj3), self.cfg, proj3)
+        q3_mem = proj3 / ".claude-env-qwen" / "projects" / cell._claude_slug(proj3) / "memory"
+        self.assertTrue(q3_mem.is_symlink())
+        self.assertEqual(q3_mem.resolve(), agy3_mem.resolve())
+
+        # Cleaning max while qwen & agy survive hands off the folder's memory instead of deleting it
+        os.chdir(proj)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cell.cmd_clean(Namespace(global_runtime=None, name="max", yes=True), self.cfg)
+        self.assertIn("folder memory will move to 'qwen' first", out.getvalue())
+        self.assertFalse(max_env.exists())
+        self.assertFalse(qwen_mem.is_symlink(), "qwen now owns the real memory directory")
+        self.assertTrue((qwen_mem / "deploy.md").is_file())
+        self.assertIn("added by qwen", (qwen_mem / "MEMORY.md").read_text())
+        self.assertIn(f"`{qwen_mem}`", (proj / ".agents" / "rules" / "cell-agy-memory.md").read_text())
+
     def seed_skill(self, name, text="---\nname: recall\ndescription: look things up\n---\n\nUse cell sessions --find.\n"):
         d = self.cfgdir / "seed" / "claude" / "skills" / name
         d.mkdir(parents=True, exist_ok=True)

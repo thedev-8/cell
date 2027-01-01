@@ -1701,19 +1701,167 @@ def project_memory_file(cwd: Path, rt: dict, name: str):
     return cwd / str(rt["memory_file"]).replace("{name}", name)
 
 
-def folder_memory_dir(cwd: Path, env_dir: Path, runtimes) -> tuple:
-    """(this folder's memory directory, the claude blueprint it is shared
-    with or ''). Several claude envs here: the one whose memory is in use."""
-    def used(inst):
+def _inst_memory_dir(inst_path: Path, cwd: Path, rt: dict) -> Path:
+    """Where this blueprint's env dir stores folder memory."""
+    if (rt or {}).get("config") == "claude":
+        return inst_path / "projects" / _claude_slug(cwd) / "memory"
+    return inst_path / "memory"
+
+
+def _mem_has_files(mem: Path) -> bool:
+    if mem.is_symlink() or not mem.is_dir():
+        return False
+    try:
+        return any(p.is_file() for p in mem.iterdir())
+    except OSError:
+        return False
+
+
+def _mem_mtime(mem: Path) -> float:
+    if mem.is_symlink() or not mem.is_dir():
+        return 0.0
+    try:
+        idx = mem / "MEMORY.md"
+        if idx.is_file() and not idx.is_symlink():
+            return idx.stat().st_mtime
+        return max((p.stat().st_mtime for p in mem.iterdir() if p.is_file()), default=0.0)
+    except OSError:
+        return 0.0
+
+
+def folder_memory_dir(cwd: Path, env_dir: Path, runtimes, *, own_rt: dict = None) -> tuple:
+    """(this folder's canonical memory directory, the blueprint it is shared
+    with or ''). One real memory directory per folder across every blueprint
+    in that folder; never crosses into other folders."""
+    insts = find_instances(cwd, runtimes)
+    env_resolved = env_dir.resolve()
+
+    real_claude = []
+    real_other = []
+    for inst in insts:
+        rt = runtimes.get(inst["runtime"]) or {}
+        mem = _inst_memory_dir(inst["path"], cwd, rt)
+        if mem.is_symlink():
+            continue
+        if rt.get("config") == "claude":
+            real_claude.append((inst, mem))
+        elif rt.get("memory_file"):
+            real_other.append((inst, mem))
+
+    def _result(inst, mem):
+        same = inst["path"].resolve() == env_resolved
+        return mem, ("" if same else inst["name"])
+
+    # 1. Existing claude memory with files (most recently updated wins).
+    claude_with_files = [(inst, mem) for inst, mem in real_claude if _mem_has_files(mem)]
+    if claude_with_files:
+        inst, mem = max(claude_with_files, key=lambda x: (_mem_mtime(x[1]), x[0]["name"]))
+        return _result(inst, mem)
+
+    # 2. Existing shared-home memory (e.g. agy created first) with files.
+    other_with_files = [(inst, mem) for inst, mem in real_other if _mem_has_files(mem)]
+    if other_with_files:
+        inst, mem = max(other_with_files, key=lambda x: (_mem_mtime(x[1]), x[0]["name"]))
+        return _result(inst, mem)
+
+    # 3. No files anywhere yet: prefer an already-initialized claude env in this folder.
+    if real_claude:
+        def _rank(item):
+            inst = item[0]
+            has_meta = (inst["path"] / META_FILE).exists()
+            is_self = inst["path"].resolve() == env_resolved
+            try:
+                mt = inst["path"].stat().st_mtime
+            except OSError:
+                mt = float("inf")
+            return (0 if has_meta else 1, 0 if not is_self else 1, mt, inst["name"])
+        inst, mem = min(real_claude, key=_rank)
+        return _result(inst, mem)
+
+    # 4. Brand-new folder with no other memory owner yet.
+    return _inst_memory_dir(env_dir, cwd, own_rt or {}), ""
+
+
+def _merge_memory_dir(src: Path, dst: Path) -> bool:
+    """Move non-conflicting memory files from src into dst and merge MEMORY.md lines.
+    Returns True only if src is left empty and safe to replace with a symlink."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for p in list(src.iterdir()):
+        if p.name == "MEMORY.md":
+            continue
+        if p.is_symlink() or p.is_dir():
+            return False
+        target = dst / p.name
+        if target.exists():
+            try:
+                if target.read_bytes() != p.read_bytes():
+                    return False
+            except OSError:
+                return False
+    src_idx = src / "MEMORY.md"
+    if src_idx.is_file() and not src_idx.is_symlink():
+        dst_idx = dst / "MEMORY.md"
         try:
-            return (inst["path"] / "projects" / _claude_slug(cwd) / "memory" / "MEMORY.md").stat().st_mtime
+            existing_lines = dst_idx.read_text(encoding="utf-8").splitlines() if dst_idx.is_file() else []
+            add_lines = src_idx.read_text(encoding="utf-8").splitlines()
+            seen = {ln.strip() for ln in existing_lines if ln.strip()}
+            merged = list(existing_lines)
+            for ln in add_lines:
+                if ln.strip() and ln.strip() not in seen:
+                    merged.append(ln)
+                    seen.add(ln.strip())
+            dst_idx.write_text("\n".join(merged).rstrip() + ("\n" if merged else ""), encoding="utf-8")
+            src_idx.unlink()
         except OSError:
-            return 0.0
-    claude = [i for i in find_instances(cwd, runtimes) if (runtimes.get(i["runtime"]) or {}).get("config") == "claude"]
-    if not claude:
-        return env_dir / "memory", ""
-    inst = max(claude, key=used)
-    return inst["path"] / "projects" / _claude_slug(cwd) / "memory", inst["name"]
+            return False
+    for p in list(src.iterdir()):
+        target = dst / p.name
+        try:
+            if target.exists():
+                p.unlink()
+            else:
+                shutil.move(str(p), str(target))
+        except OSError:
+            return False
+    try:
+        return not any(src.iterdir())
+    except OSError:
+        return False
+
+
+def sync_claude_memory(plan, cwd: Path, runtimes):
+    """Link a claude blueprint's folder memory to this folder's single shared
+    memory directory when another blueprint already owns memory here."""
+    rt = plan["rt"]
+    if rt.get("config") != "claude":
+        return
+    env_dir: Path = plan["env_dir"]
+    own_mem = _inst_memory_dir(env_dir, cwd, rt)
+    canon, shared = folder_memory_dir(cwd, env_dir, runtimes, own_rt=rt)
+    if not shared:
+        return
+    try:
+        if own_mem.is_symlink():
+            try:
+                if own_mem.resolve() == canon.resolve():
+                    return
+            except OSError:
+                pass
+            own_mem.unlink()
+        elif own_mem.exists():
+            if not own_mem.is_dir():
+                return
+            if any(own_mem.iterdir()):
+                if not _merge_memory_dir(own_mem, canon):
+                    warn(f"kept separate memory for '{plan['name']}' because a file in {own_mem} differs from {canon}")
+                    return
+            own_mem.rmdir()
+        canon.mkdir(parents=True, exist_ok=True)
+        own_mem.parent.mkdir(parents=True, exist_ok=True)
+        rel = os.path.relpath(canon, own_mem.parent)
+        os.symlink(rel, own_mem, target_is_directory=True)
+    except OSError as e:
+        warn(f"could not link '{plan['name']}' to this folder's shared memory ({canon}): {e}")
 
 
 def memory_rules(rt: dict, name: str, mem: Path, shared: str) -> str:
@@ -2308,7 +2456,9 @@ def write_instance(plan, cfg, cwd: Path):
         refresh_voice_skill(env_dir)
     git_exclude_persona(cwd, plan["rt"])
     write_persona(plan)
-    write_project_memory(plan, cwd, get_runtimes(cfg))
+    runtimes = get_runtimes(cfg)
+    sync_claude_memory(plan, cwd, runtimes)
+    write_project_memory(plan, cwd, runtimes)
     write_cli_plugin(plan, cfg)
 
     if plan["rt"].get("config") == "claude":
@@ -3444,6 +3594,10 @@ def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
                   f"   hooks: {', '.join(on) or 'none'}")
     else:
         print(f"env dir      {env_dir}{'' if env_dir.exists() else '  (will be created)'}")
+        if rt.get("config") == "claude":
+            mem, shared = folder_memory_dir(env_dir.parent, env_dir, get_runtimes(cfg or {}), own_rt=rt)
+            print(f"memory       {_tilde(mem)}  (this folder only"
+                  + (f"; shared with blueprint '{shared}')" if shared else ")"))
     print(f"auth         {'login (runtime signs in itself)' if plan['auth'] == 'login' else (mask(plan['key']) + '  from ' + str(plan['key_src']) if plan['key'] else 'NO KEY')}")
     servers = sorted(mcp_servers(cfg or {}, enabled_only=True))
     if servers and (rt.get("config") == "claude" or rt.get("plugin_mcp")):
@@ -6086,11 +6240,28 @@ def cmd_clean(args, cfg):
         print("nothing to clean: no env dirs in this folder")
         return
     runtimes = get_runtimes(cfg)
+    all_instances = find_instances(cwd, runtimes)
+    doomed_paths = {i["path"].resolve() for i in instances}
+    survivors = [i for i in all_instances if i["path"].resolve() not in doomed_paths]
+    mem_survivors = [i for i in survivors if (runtimes.get(i["runtime"]) or {}).get("config") == "claude"] + [
+        i for i in survivors if (runtimes.get(i["runtime"]) or {}).get("config") != "claude"
+        and (runtimes.get(i["runtime"]) or {}).get("memory_file")
+    ]
+    new_owner = mem_survivors[0] if mem_survivors else None
+
     copies = [(f, what) for i in instances for find, what in ((project_persona_file, "persona copy"),
                                                                (project_memory_file, "memory rules"))
               for f in [find(cwd, runtimes.get(i["runtime"]) or {}, i["name"])] if f is not None and cell_wrote(f)]
     for inst in instances:
-        print(f"  {inst['path']}" + ("  (holds this folder's memory)" if (inst["path"] / "memory" / "MEMORY.md").is_file() else ""))
+        own_mem = _inst_memory_dir(inst["path"], cwd, runtimes.get(inst["runtime"]) or {})
+        holds_mem = _mem_has_files(own_mem)
+        if holds_mem and new_owner is not None:
+            note = f"  (folder memory will move to '{new_owner['name']}' first)"
+        elif holds_mem:
+            note = "  (holds this folder's memory)"
+        else:
+            note = ""
+        print(f"  {inst['path']}{note}")
     for f, what in copies:
         print(f"  {f}  ({what})")
     kept = sorted({rt.get("home") for rt in (runtimes.get(i["runtime"]) or {} for i in instances)
@@ -6100,8 +6271,39 @@ def cmd_clean(args, cfg):
     if not confirm("Delete these env dirs? Their sessions and logins are lost.", args.yes):
         print("nothing deleted")
         return 1
+    moved_to = None
     for inst in instances:
+        own_mem = _inst_memory_dir(inst["path"], cwd, runtimes.get(inst["runtime"]) or {})
+        if new_owner is not None and _mem_has_files(own_mem):
+            dst = _inst_memory_dir(new_owner["path"], cwd, runtimes.get(new_owner["runtime"]) or {})
+            try:
+                if dst.is_symlink():
+                    dst.unlink()
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    _merge_memory_dir(own_mem, dst)
+                else:
+                    shutil.move(str(own_mem), str(dst))
+                moved_to = dst
+            except OSError as e:
+                warn(f"could not move folder memory to '{new_owner['name']}': {e}")
         shutil.rmtree(inst["path"])
+    if moved_to is not None:
+        # Re-point any other surviving claude symlinks and refresh agy memory rules
+        for surv in mem_survivors:
+            srt = runtimes.get(surv["runtime"]) or {}
+            if surv["path"].resolve() != new_owner["path"].resolve() and srt.get("config") == "claude":
+                smem = _inst_memory_dir(surv["path"], cwd, srt)
+                try:
+                    if smem.is_symlink():
+                        smem.unlink()
+                    if not smem.exists():
+                        smem.parent.mkdir(parents=True, exist_ok=True)
+                        os.symlink(os.path.relpath(moved_to, smem.parent), smem, target_is_directory=True)
+                except OSError:
+                    pass
+            if project_memory_file(cwd, srt, surv["name"]):
+                write_project_memory({"rt": srt, "name": surv["name"], "env_dir": surv["path"]}, cwd, runtimes)
     for f, _ in copies:
         remove_project_persona(f, cwd)
     print("cleaned")
