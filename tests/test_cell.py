@@ -4757,6 +4757,43 @@ class HarnessTests(FakeHome):
         }))
         self.assertEqual(clamped["thinking"], {"type": "enabled", "budget_tokens": 476})
 
+    def test_while_true_deadline_gated_backoff_has_no_false_positive(self):
+        good = self.proj / "watch_good.py"
+        good.write_text(
+            "import time\n"
+            "def watch(run_pass):\n"
+            "    paused_until = 0.0\n"
+            "    while True:\n"
+            "        if paused_until and time.monotonic() < paused_until:\n"
+            "            time.sleep(60)\n"
+            "            continue\n"
+            "        res = run_pass()\n"
+            "        if res == 'abort':\n"
+            "            paused_until = time.monotonic() + 3600\n"
+            "        else:\n"
+            "            paused_until = 0.0\n"
+            "            time.sleep(120)\n"
+        )
+        self.assertEqual(cell.harness_ast_findings(good), [])
+
+        bad = self.proj / "watch_bad.py"
+        bad.write_text(
+            "import time\n"
+            "def watch(run_pass):\n"
+            "    paused_until = 0.0\n"
+            "    while True:\n"
+            "        if paused_until and time.monotonic() < paused_until:\n"
+            "            time.sleep(60)\n"
+            "            continue\n"
+            "        res = run_pass()\n"
+            "        if res == 'abort':\n"
+            "            paused_until = time.monotonic() + 3600\n"
+            "        else:\n"
+            "            paused_until = 0.0\n"
+        )
+        self.assertTrue(any("while True:" in x for x in cell.harness_ast_findings(bad)))
+
+
 
 
 

@@ -68,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.20.0"
-WHATS_NEW = "Local-model native thinking budget enforcement (harness 'local'): ThinkingGuardProxy translates Claude Code's unbounded thinking=adaptive into server-enforced thinking.budget_tokens mapped from effort (768..4096), preventing runaway stalls in a single turn"
+VERSION = "2.20.1"
+WHATS_NEW = "Local-model harness polish: while-True AST check understands deadline-gated backoff loops & sleep helpers (zero false positives on clean watch loops), and cell loop advances when a timed-out round already checked off its item"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -6187,21 +6187,56 @@ def _expr_has_call(node: ast.AST, names: set) -> bool:
     return False
 
 
-def _stmt_paces_or_exits(stmt: ast.AST) -> bool:
-    """True when a statement on the main fallthrough path sleeps, blocks, or exits the loop."""
+def _expr_has_wait_call(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            cn = _call_name(sub.func)
+            low = cn.lower()
+            if cn in _HARNESS_WAIT_CALLS or low.startswith(("sleep_", "_sleep")) or low.endswith("_sleep"):
+                return True
+    return False
+
+
+def _loop_deadline_vars(stmts: list) -> set:
+    """Variable names tested in a pacing `if <var> ...: sleep(...)` guard at the top of a while loop."""
+    found = set()
+    for st in stmts:
+        if isinstance(st, ast.If) and any(_stmt_paces_or_exits(b) for b in st.body):
+            for sub in ast.walk(st.test):
+                if isinstance(sub, ast.Name) and any(k in sub.id.lower() for k in ("pause", "backoff", "until", "deadline", "next_", "cool", "wait")):
+                    found.add(sub.id)
+    return found
+
+
+def _assigns_future_deadline(stmt: ast.AST, deadline_vars: set) -> bool:
+    if not deadline_vars or not isinstance(stmt, ast.Assign):
+        return False
+    if not any(isinstance(t, ast.Name) and t.id in deadline_vars for t in stmt.targets):
+        return False
+    return (isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Add)
+            and any(isinstance(n, ast.Call) and _call_name(n.func) in ("monotonic", "time", "perf_counter")
+                    for n in ast.walk(stmt.value)))
+
+
+def _stmt_paces_or_exits(stmt: ast.AST, deadline_vars: set = None) -> bool:
+    """True when a statement on the main fallthrough path sleeps, blocks, sets a guarded backoff deadline, or exits the loop."""
     if isinstance(stmt, (ast.Break, ast.Return, ast.Raise)):
         return True
-    if isinstance(stmt, ast.Expr) and _expr_has_call(stmt.value, _HARNESS_WAIT_CALLS):
+    if isinstance(stmt, ast.Expr) and _expr_has_wait_call(stmt.value):
         return True
     if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and stmt.value is not None:
-        return _expr_has_call(stmt.value, _HARNESS_WAIT_CALLS)
+        if _expr_has_wait_call(stmt.value):
+            return True
+        if deadline_vars and _assigns_future_deadline(stmt, deadline_vars):
+            return True
+        return False
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
-        return any(_stmt_paces_or_exits(s) for s in stmt.body)
+        return any(_stmt_paces_or_exits(s, deadline_vars) for s in stmt.body)
     if isinstance(stmt, ast.Try):
-        return any(_stmt_paces_or_exits(s) for s in stmt.body)
+        return any(_stmt_paces_or_exits(s, deadline_vars) for s in stmt.body)
     if isinstance(stmt, ast.If) and stmt.orelse:
-        return (any(_stmt_paces_or_exits(s) for s in stmt.body)
-                and any(_stmt_paces_or_exits(s) for s in stmt.orelse))
+        return (any(_stmt_paces_or_exits(s, deadline_vars) for s in stmt.body)
+                and any(_stmt_paces_or_exits(s, deadline_vars) for s in stmt.orelse))
     return False
 
 
@@ -6237,7 +6272,8 @@ def harness_ast_findings(path: Path) -> list:
     for node in ast.walk(tree):
         # 1. Unthrottled while True fallthrough
         if isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value is True:
-            if node.body and not any(_stmt_paces_or_exits(s) for s in node.body):
+            dvars = _loop_deadline_vars(node.body)
+            if node.body and not any(_stmt_paces_or_exits(s, dvars) for s in node.body):
                 findings.append(
                     f"{path.name}:{node.lineno}: `while True:` has a fallthrough path with no sleep/wait/break "
                     f"(verify it cannot spin-hammer inside an active window or after errors)"
@@ -7111,6 +7147,17 @@ def cmd_loop(args, cfg):
         with _stall_guard_context(plan, cmd) as run_cmd:
             rc = run_and_wait(run_cmd, env, timeout=step_timeout)
         if rc == 124 and step_timeout > 0:
+            if p.is_file():
+                after_t = parse_task(p.read_text(encoding="utf-8"))
+                if after_t["done"] > info["done"]:
+                    timeouts = 0
+                    stalls = 0
+                    if after_t["total"] > 0 and after_t["open"] == 0:
+                        print(f"loop complete: all {after_t['done']}/{after_t['total']} items done")
+                        return 0
+                    print(f"note: round {rnd} timed out after {int(step_timeout)}s after checking off item "
+                          f"({after_t['done']}/{after_t['total']} done) — advancing to next item")
+                    continue
             timeouts += 1
             if timeouts >= 2:
                 print(f"loop stopped: '{name}' timed out twice in a row after {int(step_timeout)}s (progress saved in {TASK_FILE})")
