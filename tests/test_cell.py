@@ -3955,7 +3955,6 @@ class TaskAndLoopTests(FakeHome):
             "    p.write_text(txt)\n"
             "elif mode == 'block':\n"
             "    p.write_text(txt + '\\nBLOCKED: need API credentials\\n')\n"
-            "print('round ok')\n"
         )
         fake_claude.chmod(0o755)
         self.addCleanup(lambda: os.environ.pop("LOOP_TEST_MODE", None))
