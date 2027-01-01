@@ -4198,7 +4198,9 @@ class HarnessTests(FakeHome):
         self.assertIn("default", buf_cli.getvalue())
         self.assertIn("local", buf_cli.getvalue())
         self.assertIn("Local-Model Working Discipline", buf_cli.getvalue())
-        self.assertIn("thinking-stall guard", buf_cli.getvalue())
+        self.assertIn("thinking+text loop guard", buf_cli.getvalue())
+        self.assertIn("lean persona", buf_cli.getvalue())
+        self.assertIn("Bash nudges", buf_cli.getvalue())
         self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=55", buf_cli.getvalue())
 
     def test_local_harness_env_defaults_and_isolation(self):
@@ -4465,6 +4467,221 @@ class HarnessTests(FakeHome):
         self.assertIn("timed out", buf.getvalue())
         self.assertIn("loop complete: all 1/1 items done", buf.getvalue())
         self.assertEqual(marker.read_text(), "2")
+
+    def test_slim_local_persona_trims_only_local_blueprint(self):
+        big_persona = self.home / "big_claude.md"
+        filler = "Detailed guideline bullet item for this domain.\n" * 25
+        big_persona.write_text(
+            "# Global Rules\n\n"
+            "## How I work\nKeep answers concise.\n\n"
+            "## Frontend look (no AI slop)\nRead /opt/guides/reference/ui-anti-slop.md first.\n" + filler + "\n"
+            "## Trading bots\nGuide: /opt/guides/reference/trading-bots.md.\n" + filler + "\n"
+            "## Posts and writing (X, Telegram, news)\nGuide: /opt/guides/reference/writing.md.\n" + filler + "\n"
+            "## Agent safety (no guard hook: you are the guard)\nNever print secrets.\n\n"
+            "## Learned from past sessions\n- Always verify tests fresh.\n",
+            encoding="utf-8",
+        )
+        # Small personas are left untouched
+        self.assertEqual(cell._slim_local_persona("## Frontend look\nshort\n"), "## Frontend look\nshort\n")
+
+        # Frontier blueprint keeps full persona untouched via symlink
+        quiet(cell.cmd_add, blueprint_args("front2", runtime="claude", provider="anthropic",
+                                           model="opus", login=True, persona=str(big_persona)), self.cfg)
+        plan_f = cell.build_plan(self.cfg, "front2", self.proj)
+        cell.write_instance(plan_f, self.cfg, self.proj)
+        pf_front = self.proj / ".claude-env-front2" / "CLAUDE.md"
+        self.assertIn("## Frontend look (no AI slop)", pf_front.read_text(encoding="utf-8"))
+        self.assertIn("## Trading bots", pf_front.read_text(encoding="utf-8"))
+
+        # Local blueprint trims heavy domain sections, keeps safety/learned + guide index + local addendum
+        self.cfg.setdefault("providers", {})["strata"] = {"base_url": "http://127.0.0.1:18500"}
+        self.cfg.setdefault("keys", {})["strata"] = "not-a-real-key"
+        quiet(cell.cmd_add, blueprint_args("qslim", runtime="claude", provider="strata",
+                                           model="qwen4", login=False, persona=str(big_persona)), self.cfg)
+        plan_q = cell.build_plan(self.cfg, "qslim", self.proj)
+        cell.write_instance(plan_q, self.cfg, self.proj)
+        q_txt = (self.proj / ".claude-env-qslim" / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertLess(len(q_txt), len(big_persona.read_text(encoding="utf-8")))
+        self.assertIn("## Agent safety", q_txt)
+        self.assertIn("## Learned from past sessions", q_txt)
+        self.assertIn("## Domain guides", q_txt)
+        self.assertIn("/opt/guides/reference/ui-anti-slop.md", q_txt)
+        self.assertIn("Local-Model Working Discipline", q_txt)
+        self.assertNotIn("## Frontend look (no AI slop)", q_txt)
+        self.assertNotIn("## Trading bots", q_txt)
+
+    def test_thinking_guard_proxy_stops_text_repetition_loop_cleanly(self):
+        import http.client
+        import threading
+
+        mode = {"step": 0}
+
+        class FakeTextUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                step = mode["step"]
+                mode["step"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                msg_start = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[]}}\n\n'
+                text_start = 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                self.wfile.write((msg_start + text_start).encode("utf-8"))
+                self.wfile.flush()
+                if step == 0:
+                    # Repetitive text loop (should cleanly emit end_turn + guard note)
+                    rep = "Everything is now fixed and verified across every module in the project without exception. "
+                    for _ in range(18):
+                        ev = json.dumps({"type": "content_block_delta", "index": 0,
+                                         "delta": {"type": "text_delta", "text": rep}})
+                        try:
+                            self.wfile.write(f"event: content_block_delta\ndata: {ev}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                    return
+                # Step 1: Long non-repetitive prose (> 1500 chars) MUST NOT trigger
+                for i in range(45):
+                    chunk = f"Finding #{i}: module_{i}.py passed check_{i} with result code {i * 7}. "
+                    ev = json.dumps({"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "text_delta", "text": chunk}})
+                    self.wfile.write(f"event: content_block_delta\ndata: {ev}\n\n".encode("utf-8"))
+                self.wfile.write(
+                    b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                    b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":500}}\n\n'
+                    b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                )
+                self.wfile.flush()
+
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeTextUpstream)
+        self.addCleanup(lambda: (up.shutdown(), up.server_close()))
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+
+        proxy = cell.ThinkingGuardProxy(
+            f"http://127.0.0.1:{up.server_address[1]}",
+            guard_text_loops=True, text_loop_min_chars=800,
+        )
+        self.addCleanup(proxy.close)
+
+        def post_once(prompt):
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+            try:
+                body = json.dumps({
+                    "model": "qwen4", "stream": True, "max_tokens": 8192,
+                    "messages": [{"role": "user", "content": prompt}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                return resp.status, resp.read().decode("utf-8", "replace")
+            finally:
+                conn.close()
+
+        st0, b0 = post_once("summarize")
+        self.assertEqual(st0, 200)
+        self.assertIn("stopped repetitive output loop", b0)
+        self.assertIn('"stop_reason": "end_turn"', b0)
+        self.assertIn("message_stop", b0)
+        self.assertNotIn("overloaded_error", b0)
+        self.assertEqual(len(proxy.events), 1)
+        self.assertEqual(proxy.events[0]["kind"], "text_loop")
+
+        st1, b1 = post_once("detailed report")
+        self.assertEqual(st1, 200)
+        self.assertIn("Finding #44", b1)
+        self.assertNotIn("stopped repetitive output loop", b1)
+        self.assertEqual(len(proxy.events), 1)
+
+    def test_harness_before_bash_nudges_and_isolation(self):
+        # Piped pytest -> nudge
+        n1 = cell.harness_bash_nudges("source ~/venv/bin/activate && pytest tests/test_x.py -q | tail -20")
+        self.assertTrue(any("Avoid piping pytest" in x for x in n1), n1)
+        # Untimed pytest -> timeout tip
+        n2 = cell.harness_bash_nudges("python -m pytest tests/test_x.py")
+        self.assertTrue(any("timeout 60" in x for x in n2), n2)
+        # Timed unpiped pytest -> 0 nudges
+        self.assertEqual(cell.harness_bash_nudges("timeout 60 python -m pytest tests/test_x.py"), [])
+        # Bare grep/sed/cat -> Read/Grep tip
+        self.assertTrue(cell.harness_bash_nudges("grep -rn foo src/"))
+        self.assertTrue(cell.harness_bash_nudges("sed -n 1,50p app.py"))
+        self.assertTrue(cell.harness_bash_nudges("cat README.md"))
+        # Normal / write / follow commands -> 0 nudges
+        self.assertEqual(cell.harness_bash_nudges("git status --short"), [])
+        self.assertEqual(cell.harness_bash_nudges("sed -i 's/a/b/' app.py"), [])
+        self.assertEqual(cell.harness_bash_nudges("tail -f app.log"), [])
+        self.assertEqual(cell.harness_bash_nudges("cat <<EOF > out.txt\nhi\nEOF"), [])
+
+        # Hook CLI mode returns non-blocking PreToolUse additionalContext (never deny)
+        old_in = sys.stdin
+        buf = io.StringIO()
+        try:
+            sys.stdin = io.StringIO(json.dumps({"tool_input": {"command": "grep -n foo bar.py"}}))
+            with contextlib.redirect_stdout(buf):
+                cell.cmd_harness(Namespace(action="check", paths=[], profile="local",
+                                           before_bash=True, after_edit=False, on_stop=False), self.cfg)
+        finally:
+            sys.stdin = old_in
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertIn("Read", out["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+
+        # Settings wiring: local attaches PreToolUse Bash hook; default does not; switching removes it
+        self.cfg.setdefault("providers", {})["strata"] = {"base_url": "http://127.0.0.1:18500"}
+        self.cfg.setdefault("keys", {})["strata"] = "not-a-real-key"
+        quiet(cell.cmd_add, blueprint_args("qbash", runtime="claude", provider="strata", model="qwen4", login=False), self.cfg)
+        plan_q = cell.build_plan(self.cfg, "qbash", self.proj)
+        cell.write_instance(plan_q, self.cfg, self.proj)
+        sq = json.loads((self.proj / ".claude-env-qbash" / "settings.json").read_text())
+        self.assertTrue(any("--before-bash" in str(h) for h in sq.get("hooks", {}).get("PreToolUse", [])))
+
+        self.cfg["blueprints"]["qbash"]["harness"] = "default"
+        plan_d = cell.build_plan(self.cfg, "qbash", self.proj)
+        cell.write_instance(plan_d, self.cfg, self.proj)
+        sd = json.loads((self.proj / ".claude-env-qbash" / "settings.json").read_text())
+        self.assertNotIn("PreToolUse", sd.get("hooks", {}))
+
+    def test_harness_ast_leaked_session_and_429_retry(self):
+        f = self.proj / "net_client.py"
+        f.write_text(
+            "import time\n"
+            "class GoodClient:\n"
+            "    def __init__(self):\n"
+            "        self._s = Session()\n"
+            "    def close(self):\n"
+            "        self._s.close()\n"
+            "class LeakyCollector:\n"
+            "    def __init__(self):\n"
+            "        self._api = HttpClient()\n"
+            "    def run(self):\n"
+            "        return 1\n"
+            "def fetch_bad(sess, url):\n"
+            "    for _ in range(4):\n"
+            "        r = sess.get(url)\n"
+            "        if r.status_code in (429, 500):\n"
+            "            time.sleep(2)\n"
+            "            continue\n"
+            "        return r\n"
+            "def fetch_good(sess, url):\n"
+            "    for _ in range(3):\n"
+            "        r = sess.get(url)\n"
+            "        if r.status_code == 429:\n"
+            "            raise RuntimeError('rate limited')\n"
+            "        return r\n"
+        )
+        issues = cell.harness_ast_findings(f)
+        self.assertTrue(any("LeakyCollector.__init__" in x and "self._api" in x for x in issues), issues)
+        self.assertFalse(any("GoodClient" in x for x in issues), issues)
+        self.assertTrue(any("HTTP 429 is retried" in x for x in issues), issues)
+        self.assertEqual(len(issues), 2, issues)
+
 
 
 

@@ -68,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.18.0"
-WHATS_NEW = "Local-model anti-stall guard (harness 'local'): early 55% auto-compact, output/effort caps, automatic SSE thinking-stall watchdog proxy with self-healing retries, and --step-timeout in cell loop (frontier blueprints stay untouched)"
+VERSION = "2.19.0"
+WHATS_NEW = "Local-model harness v2 (harness 'local'): lean domain-trimmed persona, text-loop breaker in ThinkingGuardProxy, PreToolUse Bash nudges (Read/Grep + unpiped timed pytest), and leaked-session + 429-retry AST checks (frontier blueprints untouched)"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -585,7 +585,7 @@ LOCAL_HARNESS_ADDENDUM = """\
 - **Keep multi-step work in `.cell-task.md`:** Before editing 2+ files, create or update `.cell-task.md` with small `- [ ]` steps and check them off as you verify each one. If context passes ~55–60%, finish the current step, update `.cell-task.md`, and suggest `/clear` or `cell loop`.
 - **Keep reasoning tight:** Think briefly, then make one small verified tool call at a time; never loop in private thinking trying to plan an entire multi-file rewrite in one turn.
 - **No dead code or unbuilt claims:** Every function, method, and class you add must be wired into a real caller or test. Never document a feature in README as working unless the live code path actually calls it.
-- **New code requires new tests:** Running only pre-existing tests does NOT verify new code. Every new module or package must ship with its own unit tests (covering boundary/date/time math, error/retry/429 paths, and shutdown/cleanup), run directly by name (`pytest tests/test_<new>.py` or `python3 -m unittest ...`) and passing fresh after your last edit.
+- **New code requires new tests:** Running only pre-existing tests does NOT verify new code. Every new module or package must ship with its own unit tests (covering boundary/date/time math, error/retry/429 paths, and shutdown/cleanup), run directly by name with a timeout (`timeout 60 pytest tests/test_<new>.py`, never piped to `| tail`) and passing fresh after your last edit.
 - **Mandatory self-review before saying done:** Re-read every file you created or modified once checking specifically for: (1) `while True` loops missing a sleep/backoff on the fallthrough path or on rate-limit errors, (2) date/time/timezone math edge cases, (3) background threads/sockets/sessions leaked without a stop signal or `close()`, (4) mismatched User-Agent/TLS/headers across HTTP and WebSocket clients, and (5) dead/uncalled methods.
 """
 
@@ -593,14 +593,18 @@ DEFAULT_HARNESSES = {
     "default": {
         "note": "standard harness for frontier models (Claude, Antigravity, Codex, Gemini) — zero extra overhead",
         "addendum": "",
+        "slim_persona": False,
+        "before_bash": False,
         "after_edit": False,
         "on_stop": False,
         "env": {},
         "stall_guard": False,
     },
     "local": {
-        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — early auto-compact, thinking-stall watchdog proxy with auto-retry, AST edit checks, and 1-shot test + dead-code Stop gate",
+        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — lean persona, early 55% auto-compact, thinking+text loop watchdog proxy, Bash nudges, AST edit checks, and 1-shot test + dead-code Stop gate",
         "addendum": LOCAL_HARNESS_ADDENDUM,
+        "slim_persona": True,
+        "before_bash": True,
         "after_edit": True,
         "on_stop": True,
         "env": {
@@ -613,6 +617,8 @@ DEFAULT_HARNESSES = {
         "stall_max_thinking_chars": 16000,   # ~4,000 thinking tokens
         "stall_max_thinking_secs": 150,      # 2.5 min inside a single thinking block
         "stall_max_retries": 2,              # retry #1: lower effort + nudge; retry #2: disable thinking
+        "guard_text_loops": True,            # cleanly finish turn if text_delta repeats 4x verbatim
+        "stall_text_loop_min_chars": 2400,
     },
 }
 
@@ -1534,7 +1540,7 @@ def planned_settings(plan, cfg, existing: dict, meta: dict):
     # Per-blueprint harness hooks (only attached when this blueprint's harness enables them; default = none)
     hname = plan.get("harness") or "default"
     hspec = plan.get("harness_spec") or {}
-    for ev_key in ("PostToolUse", "Stop"):
+    for ev_key in ("PreToolUse", "PostToolUse", "Stop"):
         if ev_key in hooks:
             cleaned = [e for e in (hooks.get(ev_key) or [])
                        if not (isinstance(e, dict) and any(" harness check " in str(h.get("command") or "")
@@ -1543,6 +1549,11 @@ def planned_settings(plan, cfg, existing: dict, meta: dict):
                 hooks[ev_key] = cleaned
             else:
                 hooks.pop(ev_key, None)
+    if hspec.get("before_bash"):
+        hooks.setdefault("PreToolUse", []).append({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": harness_hook_command("--before-bash", hname)}],
+        })
     if hspec.get("after_edit"):
         hooks.setdefault("PostToolUse", []).append({
             "matcher": "Write|Edit|MultiEdit",
@@ -1658,13 +1669,65 @@ def copy_seed(plan):
     return copied
 
 
+_SLIM_DOMAIN_HEADINGS = (
+    "build rules", "scraping rules", "frontend look", "bots (",
+    "trading bots", "posts and writing",
+)
+
+
+def _slim_local_persona(text: str) -> str:
+    """Trim domain-specific reference sections out of a large global CLAUDE.md for local
+    (smaller-context) blueprints while preserving safety, vault, workflow, and learned rules,
+    and keeping a compact index to any reference/*.md guides mentioned in trimmed sections."""
+    if not text or len(text) < 4000:
+        return text
+    matches = list(re.finditer(r"^##\s+(.+)$", text, re.M))
+    if not matches:
+        return text
+    kept = [text[:matches[0].start()]]
+    trimmed_titles = []
+    guide_paths = []
+    for i, m in enumerate(matches):
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        title = m.group(1).strip()
+        sec = text[start:end]
+        low = title.lower()
+        if any(low.startswith(p) for p in _SLIM_DOMAIN_HEADINGS):
+            trimmed_titles.append(title)
+            for pm in re.findall(r"(?:~|/[A-Za-z0-9_.-]+)(?:/[A-Za-z0-9_.-]+)+/reference/[A-Za-z0-9_.-]+\.md", sec):
+                if pm not in guide_paths:
+                    guide_paths.append(pm)
+        else:
+            kept.append(sec)
+    if not trimmed_titles:
+        return text
+    pointer = ["\n## Domain guides (trimmed for local context — read on demand only)\n"]
+    pointer.append(f"- Omitted sections: {', '.join(trimmed_titles)}.\n")
+    if guide_paths:
+        pointer.append(f"- Read the relevant guide only when working on that topic: {', '.join(guide_paths)}.\n")
+    # Insert pointer right before '## Learned from past sessions' (or at end)
+    out = []
+    inserted = False
+    for chunk in kept:
+        if not inserted and re.search(r"(?m)^##\s+Learned from past sessions\b", chunk):
+            out.append("".join(pointer) + "\n")
+            inserted = True
+        out.append(chunk)
+    if not inserted:
+        out.append("".join(pointer))
+    return "".join(out).rstrip("\n")
+
+
 def write_persona(plan):
     """Template name -> file content; file path -> symlink (copy on
     platforms without symlinks) so one shared file stays the source of truth.
-    When the blueprint uses a harness with an addendum (e.g. 'local'), writes a
-    merged per-env copy so the addendum applies only to this blueprint."""
+    When the blueprint uses a harness with an addendum or slim_persona (e.g. 'local'),
+    writes a per-env copy so those changes apply only to this blueprint."""
     persona = plan["persona"]
-    addendum = str((plan.get("harness_spec") or {}).get("addendum") or "").strip()
+    hspec = plan.get("harness_spec") or {}
+    addendum = str(hspec.get("addendum") or "").strip()
+    slim = bool(hspec.get("slim_persona"))
     target = project_persona_file(plan["env_dir"].parent, plan["rt"], plan["name"])
     if target is not None:
         return write_project_persona(plan, target)
@@ -1672,7 +1735,7 @@ def write_persona(plan):
         return
     pf = plan["env_dir"] / (plan["rt"].get("persona_file") or "AGENTS.md")
     pf.parent.mkdir(parents=True, exist_ok=True)
-    if not addendum:
+    if not addendum and not slim:
         src = Path(persona).expanduser()
         if src.is_file():
             src = src.resolve()
@@ -1706,7 +1769,9 @@ def write_persona(plan):
                 raise CellError(f"persona '{persona}' is neither a template ({', '.join(template_names())}) "
                                 f"nor an existing file")
             base = t_body.rstrip("\n")
-    merged = (f"{base}\n\n{addendum}\n" if base else f"{addendum}\n")
+    if slim and base:
+        base = _slim_local_persona(base)
+    merged = (f"{base}\n\n{addendum}\n" if (base and addendum) else f"{base or addendum}\n")
     if pf.is_symlink():
         pf.unlink()
     if not pf.exists() or pf.read_text(encoding="utf-8") != merged:
@@ -3963,8 +4028,12 @@ def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
     if plan.get("harness") and plan["harness"] != "default":
         hspec = plan.get("harness_spec") or {}
         parts = []
+        if hspec.get("slim_persona"):
+            parts.append("lean persona")
         if hspec.get("addendum"):
             parts.append("addendum")
+        if hspec.get("before_bash"):
+            parts.append("Bash nudges")
         if hspec.get("after_edit"):
             parts.append("AST edit check")
         if hspec.get("on_stop"):
@@ -3973,7 +4042,8 @@ def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
             mc = int(hspec.get("stall_max_thinking_chars") or 16000)
             ms = int(hspec.get("stall_max_thinking_secs") or 150)
             mr = int(hspec.get("stall_max_retries") or 2)
-            parts.append(f"thinking-stall guard (~{mc // 4} tok / {ms}s, auto-retry x{mr})")
+            tloop = "+text-loop" if hspec.get("guard_text_loops", True) else ""
+            parts.append(f"thinking{tloop} guard (~{mc // 4} tok / {ms}s, auto-retry x{mr})")
         print(f"harness      {plan['harness']}" + (f"  ({', '.join(parts)})" if parts else ""))
     if plan["persona"]:
         copy = project_persona_file(env_dir.parent, rt, plan["name"])
@@ -5518,7 +5588,8 @@ class ThinkingGuardProxy:
 
     def __init__(self, upstream: str, *, max_thinking_chars: int = 16000,
                  max_thinking_secs: float = 150.0, max_retries: int = 2,
-                 retry_ttl: float = 300.0):
+                 retry_ttl: float = 300.0, guard_text_loops: bool = True,
+                 text_loop_min_chars: int = 2400):
         if not _is_local_url(upstream):
             raise CellError(f"stall guard refuses non-local upstream URL: {upstream}")
         parsed = urllib.parse.urlsplit(upstream.rstrip("/"))
@@ -5531,6 +5602,8 @@ class ThinkingGuardProxy:
         self.max_thinking_secs = float(max_thinking_secs)
         self.max_retries = max(0, int(max_retries))
         self.retry_ttl = float(retry_ttl)
+        self.guard_text_loops = bool(guard_text_loops)
+        self.text_loop_min_chars = max(800, int(text_loop_min_chars))
         self._lock = threading.Lock()
         self._retries: dict = {}
         self.events: list = []
@@ -5568,6 +5641,7 @@ class ThinkingGuardProxy:
         nxt = attempt + 1
         rec = {
             "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "kind": "thinking_stall",
             "fp": fp,
             "attempt": nxt,
             "max_retries": self.max_retries,
@@ -5577,6 +5651,18 @@ class ThinkingGuardProxy:
         }
         with self._lock:
             self._retries[fp] = (nxt, time.monotonic())
+            self.events.append(rec)
+        _log_stall_guard_event(rec)
+
+    def _record_text_loop(self, fp: str, text_chars: int):
+        rec = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "kind": "text_loop",
+            "fp": fp,
+            "reason": "repetitive text output loop detected",
+            "text_chars": text_chars,
+        }
+        with self._lock:
             self.events.append(rec)
         _log_stall_guard_event(rec)
 
@@ -5696,6 +5782,10 @@ class ThinkingGuardProxy:
                     thinking_started = None
                     thinking_chars = 0
                     thinking_buf = ""
+                    active_text_idx = None
+                    text_chars = 0
+                    text_buf = ""
+                    text_loop_broken = False
                     frame = bytearray()
                     stalled_reason = ""
                     can_retry = bool(fp) and attempt < proxy.max_retries
@@ -5753,15 +5843,27 @@ class ThinkingGuardProxy:
                                     in_thinking = True
                                     if thinking_started is None:
                                         thinking_started = time.monotonic()
-                                elif cbt in ("text", "tool_use", "server_tool_use"):
+                                elif cbt == "text":
                                     in_thinking = False
                                     saw_output = True
+                                    active_text_idx = ev.get("index", 0)
+                                    text_buf = ""
+                                    rsock = _resp_sock()
+                                    if rsock is not None:
+                                        with contextlib.suppress(OSError):
+                                            rsock.settimeout(600.0)
+                                elif cbt in ("tool_use", "server_tool_use"):
+                                    in_thinking = False
+                                    saw_output = True
+                                    active_text_idx = None
                                     rsock = _resp_sock()
                                     if rsock is not None:
                                         with contextlib.suppress(OSError):
                                             rsock.settimeout(600.0)
                             elif et == "content_block_stop":
                                 in_thinking = False
+                                if active_text_idx is not None and ev.get("index") == active_text_idx:
+                                    active_text_idx = None
                             elif et == "content_block_delta":
                                 delta = ev.get("delta") or {}
                                 dt_type = delta.get("type")
@@ -5771,9 +5873,22 @@ class ThinkingGuardProxy:
                                     thinking_buf = (thinking_buf + chunk_s)[-6000:]
                                     if thinking_started is None:
                                         thinking_started = time.monotonic()
-                                elif dt_type in ("text_delta", "input_json_delta"):
+                                elif dt_type == "text_delta":
                                     saw_output = True
                                     in_thinking = False
+                                    if active_text_idx is None:
+                                        active_text_idx = ev.get("index", 0)
+                                    chunk_s = delta.get("text") or ""
+                                    text_chars += len(chunk_s)
+                                    text_buf = (text_buf + chunk_s)[-6000:]
+                                    rsock = _resp_sock()
+                                    if rsock is not None:
+                                        with contextlib.suppress(OSError):
+                                            rsock.settimeout(600.0)
+                                elif dt_type == "input_json_delta":
+                                    saw_output = True
+                                    in_thinking = False
+                                    active_text_idx = None
                                     rsock = _resp_sock()
                                     if rsock is not None:
                                         with contextlib.suppress(OSError):
@@ -5790,8 +5905,42 @@ class ThinkingGuardProxy:
                             if stalled_reason:
                                 break
 
+                        if (proxy.guard_text_loops and active_text_idx is not None
+                                and _has_thinking_loop(text_buf, min_chars=proxy.text_loop_min_chars)):
+                            text_loop_broken = True
+                            break
+
                         self._write_chunk(bytes(frame))
                         frame.clear()
+
+                    if text_loop_broken:
+                        if resp is not None:
+                            with contextlib.suppress(OSError):
+                                resp.close()
+                        with contextlib.suppress(OSError):
+                            conn.close()
+                        proxy._record_text_loop(fp, text_chars)
+                        idx_out = active_text_idx if active_text_idx is not None else 0
+                        close_events = [
+                            ("content_block_delta", {
+                                "type": "content_block_delta", "index": idx_out,
+                                "delta": {"type": "text_delta", "text": "\n\n[cell guard: stopped repetitive output loop]"},
+                            }),
+                            ("content_block_stop", {"type": "content_block_stop", "index": idx_out}),
+                            ("message_delta", {
+                                "type": "message_delta",
+                                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                "usage": {"output_tokens": max(1, (thinking_chars + text_chars) // 4)},
+                            }),
+                            ("message_stop", {"type": "message_stop"}),
+                        ]
+                        for ev_name, ev_obj in close_events:
+                            self._write_chunk(f"event: {ev_name}\ndata: {json.dumps(ev_obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                        if fp:
+                            proxy._clear_retry(fp)
+                        return
 
                     if stalled_reason:
                         elapsed = (time.monotonic() - thinking_started) if thinking_started is not None else 0.0
@@ -5856,6 +6005,8 @@ def _stall_guard_context(plan: dict, cmd: list):
         max_thinking_chars=int(hspec.get("stall_max_thinking_chars") or 16000),
         max_thinking_secs=float(hspec.get("stall_max_thinking_secs") or 150),
         max_retries=int(hspec.get("stall_max_retries") if hspec.get("stall_max_retries") is not None else 2),
+        guard_text_loops=bool(hspec.get("guard_text_loops", True)),
+        text_loop_min_chars=int(hspec.get("stall_text_loop_min_chars") or 2400),
     )
     try:
         override = json.dumps({"env": {"ANTHROPIC_BASE_URL": proxy.url}}, separators=(",", ":"))
@@ -6025,7 +6176,105 @@ def harness_ast_findings(path: Path) -> list:
             if isinstance(stmts, list) and len(stmts) >= 2:
                 _check_block_rand_log_sleep(stmts, path, findings)
 
+        # 5. Leaked HTTP/API session or client created in __init__ with no close()/__exit__()
+        if isinstance(node, ast.ClassDef):
+            methods = {n.name: n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            if not ({"close", "aclose", "__exit__", "__aexit__"} & set(methods)):
+                init_fn = methods.get("__init__")
+                if init_fn is not None:
+                    leaked_attrs = []
+                    for sub in ast.walk(init_fn):
+                        if isinstance(sub, (ast.Assign, ast.AnnAssign)) and isinstance(sub.value, ast.Call):
+                            targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                            ctor = _call_name(sub.value.func)
+                            is_sess = (
+                                ctor in {"Session", "AsyncSession", "ClientSession", "HTTPConnection",
+                                         "HTTPSConnection", "Client", "AsyncClient", "TrwApi"}
+                                or (ctor.endswith(("Session", "Client"))
+                                    and not ctor.startswith(("Fake", "Mock", "Stub", "Dummy")))
+                            )
+                            if not is_sess:
+                                continue
+                            for tgt in targets:
+                                if (isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name)
+                                        and tgt.value.id == "self"):
+                                    leaked_attrs.append((sub.lineno, tgt.attr, ctor))
+                    if leaked_attrs:
+                        closed_attrs = set()
+                        for mname, mnode in methods.items():
+                            if mname == "__init__":
+                                continue
+                            for sub in ast.walk(mnode):
+                                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                                        and sub.func.attr in ("close", "aclose")
+                                        and isinstance(sub.func.value, ast.Attribute)
+                                        and isinstance(sub.func.value.value, ast.Name)
+                                        and sub.func.value.value.id == "self"):
+                                    closed_attrs.add(sub.func.value.attr)
+                        for lineno, attr_name, ctor in leaked_attrs:
+                            if attr_name not in closed_attrs:
+                                findings.append(
+                                    f"{path.name}:{lineno}: `{node.name}.__init__` creates `{ctor}()` on "
+                                    f"`self.{attr_name}` but `{node.name}` has no `close()`/`__exit__()` to release it"
+                                )
+
+        # 6. HTTP 429 retried inside a loop with sleep + continue
+        if isinstance(node, (ast.For, ast.While)):
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.If):
+                    continue
+                has_429 = any(isinstance(c, ast.Constant) and c.value == 429 for c in ast.walk(sub.test))
+                has_status = any(
+                    (isinstance(n, ast.Attribute) and "status" in n.attr.lower())
+                    or (isinstance(n, ast.Name) and "status" in n.id.lower())
+                    for n in ast.walk(sub.test)
+                )
+                if not (has_429 and has_status):
+                    continue
+                body_has_sleep = any(
+                    isinstance(n, ast.Call) and _call_name(n.func) == "sleep"
+                    for st in sub.body for n in ast.walk(st)
+                )
+                body_has_continue = any(
+                    isinstance(n, ast.Continue)
+                    for st in sub.body for n in ast.walk(st)
+                )
+                if body_has_sleep and body_has_continue:
+                    findings.append(
+                        f"{path.name}:{sub.lineno}: HTTP 429 is retried inside a loop with sleep/continue "
+                        f"(for scrapers/rate-limited targets, stop immediately on 429/403 bans instead of retrying)"
+                    )
+
     return findings
+
+
+def harness_bash_nudges(command: str) -> list:
+    """Non-blocking PreToolUse nudges for local models on Bash calls (empty list = 0 overhead)."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return []
+    nudges = []
+    # 1. Piped pytest/unittest hides failures and violates unpiped test verification
+    if re.search(r"\b(?:pytest|unittest)\b", cmd) and re.search(r"\|\s*(?:tail|head)\b", cmd):
+        nudges.append(
+            "Avoid piping pytest/unittest to `tail`/`head` — run unpiped with a timeout "
+            "(e.g. `timeout 60 pytest ...`) so full counts and tracebacks stay visible."
+        )
+    # 2. Untimed pytest can hang indefinitely on unmocked loops/sockets
+    elif (re.search(r"\bpytest\b", cmd)
+          and not re.search(r"\btimeout\s+\d+", cmd)
+          and not re.search(r"--(?:version|help|collect-only)\b", cmd)):
+        nudges.append(
+            "Tip: prefix `pytest` with `timeout 60` so an unmocked loop or socket cannot hang."
+        )
+    # 3. Bare read-only shell file inspection (grep/sed -n/cat/head) bloats local context
+    if (not re.search(r"[<>`]|sed\s+-i|tail\s+-f|\$\(", cmd)
+            and re.match(r"^(?:cd\s+[^&;]+\s*&&\s*)?(?:grep|egrep|fgrep|rg|cat|head|sed\s+-n)\b", cmd)):
+        nudges.append(
+            "Tip: prefer the `Read`, `Grep`, or `Glob` tools over Bash `grep`/`sed`/`cat` — "
+            "they keep raw stdout from bloating your context window."
+        )
+    return nudges
 
 
 def harness_dead_symbols(pkg_dir: Path, project_root: Path = None) -> list:
@@ -6162,14 +6411,18 @@ def cmd_harness(args, cfg):
             used_by.setdefault(h, []).append(bname)
         for hname, hspec in sorted(harnesses.items()):
             flags = []
+            if hspec.get("slim_persona"):
+                flags.append("lean persona")
             if hspec.get("addendum"):
                 flags.append("addendum")
+            if hspec.get("before_bash"):
+                flags.append("Bash nudges")
             if hspec.get("after_edit"):
                 flags.append("after-edit AST")
             if hspec.get("on_stop"):
                 flags.append("Stop test+dead-code gate")
             if hspec.get("stall_guard"):
-                flags.append("thinking-stall guard")
+                flags.append("thinking+text loop guard")
             users = ", ".join(used_by.get(hname, [])) or "none"
             print(f"  {hname:<12} [{', '.join(flags) or 'minimal'}]  blueprints: {users}")
             if hspec.get("note"):
@@ -6185,13 +6438,16 @@ def cmd_harness(args, cfg):
         h = harnesses[target]
         print(f"harness     {target}")
         print(f"note        {h.get('note') or '-'}")
+        print(f"slim_persona {bool(h.get('slim_persona'))}")
+        print(f"before_bash {bool(h.get('before_bash'))}")
         print(f"after_edit  {bool(h.get('after_edit'))}")
         print(f"on_stop     {bool(h.get('on_stop'))}")
         if h.get("stall_guard"):
             mc = int(h.get("stall_max_thinking_chars") or 16000)
             ms = int(h.get("stall_max_thinking_secs") or 150)
             mr = int(h.get("stall_max_retries") if h.get("stall_max_retries") is not None else 2)
-            print(f"stall_guard True  (max ~{mc // 4} thinking tok / {ms}s, auto-retry x{mr})")
+            tl = " + text-loop breaker" if h.get("guard_text_loops", True) else ""
+            print(f"stall_guard True  (max ~{mc // 4} thinking tok / {ms}s, auto-retry x{mr}{tl})")
         else:
             print("stall_guard False")
         if h.get("env"):
@@ -6204,8 +6460,8 @@ def cmd_harness(args, cfg):
         return 0
 
     if action == "check":
-        # Hook mode (--after-edit / --on-stop) vs manual folder/file check
-        if args.after_edit or args.on_stop:
+        # Hook mode (--before-bash / --after-edit / --on-stop) vs manual folder/file check
+        if getattr(args, "before_bash", False) or args.after_edit or args.on_stop:
             ev = {}
             if not sys.stdin.isatty():
                 try:
@@ -6216,6 +6472,13 @@ def cmd_harness(args, cfg):
                     ev = {}
             sid = str(ev.get("session_id") or "")
             proj_root = Path(str(ev.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()))
+            if getattr(args, "before_bash", False):
+                ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+                nudges = harness_bash_nudges(str(ti.get("command") or ""))
+                if nudges:
+                    msg = "cell harness (local):\n" + "\n".join(f"- {n}" for n in nudges)
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}))
+                return 0
             if args.after_edit:
                 ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
                 fp = str(ti.get("file_path") or ti.get("path") or "").strip()
@@ -17464,6 +17727,7 @@ def build_parser():
     sp.add_argument("action", nargs="?", choices=["list", "show", "check"], help="list (default) | show NAME | check [PATH…]")
     sp.add_argument("paths", nargs="*", help="show: harness name; check: files or folders to scan")
     sp.add_argument("--profile", default="local", help="check: harness profile name")
+    sp.add_argument("--before-bash", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--after-edit", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--on-stop", action="store_true", help=argparse.SUPPRESS)
 
