@@ -65,8 +65,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.15.0"
-WHATS_NEW = "Read agent answers aloud (cell voice speak / stop / hotkey): press Ctrl+Alt+S anywhere to hear the latest answer in natural neural voice (English + Lithuanian, offline fallback) and press again to stop"
+VERSION = "2.15.1"
+WHATS_NEW = "Built-in Strata local provider (port 18500, telemetry off), Antigravity statusline with 5h/7d quota, and cell learn use agy"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -407,6 +407,18 @@ DEFAULT_PROVIDERS = {
         "default_model": "qwen3.5",
         "note": "local Ollama server (no key needed)",
         "docs": "https://docs.ollama.com/integrations/claude-code",
+    },
+    "strata": {
+        "key_env": "STRATA_API_KEY",
+        "base_url": "http://localhost:18500",
+        "auth": "token",
+        "env": {
+            "DISABLE_TELEMETRY": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        },
+        "default_model": "qwen4-35b-a3b",
+        "note": "local Strata server (port 18500; in a VM set --base-url http://10.0.2.2:18500)",
+        "docs": "https://bodegaone.ai",
     },
     "openai": {
         "key_env": "OPENAI_API_KEY",

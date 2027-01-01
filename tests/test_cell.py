@@ -1907,6 +1907,41 @@ class BuiltInRuntimeTests(FakeHome):
         warned = cell.build_plan(self.cfg, "oc", self.proj)["warnings"]
         self.assertTrue(any("persona is not applied" in w for w in warned), "a persona nobody would read is said out loud")
 
+    def test_strata_builtin_provider_isolates_and_disables_telemetry(self):
+        saved_strata = os.environ.pop("STRATA_API_KEY", None)
+        self.addCleanup(lambda: os.environ.__setitem__("STRATA_API_KEY", saved_strata) if saved_strata is not None else os.environ.pop("STRATA_API_KEY", None))
+        providers = cell.get_providers({})
+        self.assertIn("strata", providers)
+        self.assertEqual(providers["strata"]["base_url"], "http://localhost:18500")
+        self.assertEqual(providers["strata"]["key_env"], "STRATA_API_KEY")
+
+        self.add("qwen", runtime="claude", provider="strata", model="qwen4-35b-a3b", permissions="bypass", persona=str(self.persona))
+        # Without a stored key, build_plan warns instead of silently calling Anthropic
+        plan_nokey = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertTrue(any("cell keys set strata" in w for w in plan_nokey["warnings"]), plan_nokey["warnings"])
+
+        # With a stored key + custom VM base URL override, settings.json disables telemetry and launch drops ANTHROPIC_API_KEY
+        self.cfg.setdefault("providers", {})["strata"] = {"base_url": "http://10.0.2.2:18500"}
+        self.cfg.setdefault("keys", {})["strata"] = "not-a-real-strata-key"
+        os.environ["ANTHROPIC_API_KEY"] = "must-not-leak"
+        plan = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertEqual(plan["warnings"], [])
+        self.assertEqual(plan["settings_env"]["ANTHROPIC_BASE_URL"], "http://10.0.2.2:18500")
+        self.assertEqual(plan["settings_env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "qwen4-35b-a3b")
+        self.assertEqual(plan["settings_env"]["DISABLE_TELEMETRY"], "1")
+        self.assertEqual(plan["settings_env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        cell.write_instance(plan, self.cfg, self.proj)
+        settings = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertEqual(settings["env"]["ANTHROPIC_BASE_URL"], "http://10.0.2.2:18500")
+        self.assertEqual(settings["env"]["DISABLE_TELEMETRY"], "1")
+        self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
+        self.assertNotIn("not-a-real-strata-key", (self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        _, env = cell.launch_command(plan)
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.proj / ".claude-env-qwen"))
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "not-a-real-strata-key")
+        self.assertEqual(env["STRATA_API_KEY"], "not-a-real-strata-key")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+
 
 class McpTests(FakeHome):
     """One list of MCP servers, written into claude envs and antigravity's plugin."""
