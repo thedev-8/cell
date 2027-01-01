@@ -66,8 +66,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.16.0"
-WHATS_NEW = "Never-forget task board & fresh-context loop (cell task / cell loop) with auto SessionStart/compact re-injection, Strata tok/s + electricity status bar, and unified per-folder memory"
+VERSION = "2.17.0"
+WHATS_NEW = "Per-blueprint model harnesses (cell harness / --harness local): tailored instructions, real-time AST edit checks, and 1-shot test + dead-code Stop gate for local models (qwen) while frontier blueprints (max, agy) stay untouched"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -406,6 +406,7 @@ DEFAULT_PROVIDERS = {
         "auth": "token",
         "token": "ollama",
         "default_model": "qwen3.5",
+        "default_harness": "local",
         "note": "local Ollama server (no key needed)",
         "docs": "https://docs.ollama.com/integrations/claude-code",
     },
@@ -419,6 +420,7 @@ DEFAULT_PROVIDERS = {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         },
         "default_model": "qwen4-35b-a3b",
+        "default_harness": "local",
         "note": "local Strata server (port 18500; auto context window; in a VM set --base-url http://10.0.2.2:18500)",
         "docs": "https://bodegaone.ai",
     },
@@ -511,7 +513,7 @@ def dumps_toml(data: dict) -> str:
 # Config
 # --------------------------------------------------------------------------
 
-SECTIONS = ("blueprints", "keys", "runtimes", "providers", "hooks", "voice", "plugins", "arm", "mcp", "usage")
+SECTIONS = ("blueprints", "keys", "runtimes", "providers", "harnesses", "hooks", "voice", "plugins", "arm", "mcp", "usage")
 
 
 def empty_config() -> dict:
@@ -571,6 +573,51 @@ def get_runtimes(cfg: dict) -> dict:
 
 def get_providers(cfg: dict) -> dict:
     return _merge(DEFAULT_PROVIDERS, cfg.get("providers", {}))
+
+
+LOCAL_HARNESS_ADDENDUM = """\
+<!-- cell harness 'local': added only for this blueprint; max/agy stay untouched -->
+
+## Local-Model Working Discipline (harness: local)
+- **Protect your context window:** Use `Read`, `Grep`, and `Glob` tools instead of `Bash` (`sed`, `cat`, `grep`, `head`) so raw stdout does not bloat context.
+- **Keep multi-step work in `.cell-task.md`:** Before editing 2+ files, create or update `.cell-task.md` with small `- [ ]` steps and check them off as you verify each one. If context passes ~55–60%, finish the current step, update `.cell-task.md`, and suggest `/clear` or `cell loop`.
+- **No dead code or unbuilt claims:** Every function, method, and class you add must be wired into a real caller or test. Never document a feature in README as working unless the live code path actually calls it.
+- **New code requires new tests:** Running only pre-existing tests does NOT verify new code. Every new module or package must ship with its own unit tests (covering boundary/date/time math, error/retry/429 paths, and shutdown/cleanup), run directly by name (`pytest tests/test_<new>.py` or `python3 -m unittest ...`) and passing fresh after your last edit.
+- **Mandatory self-review before saying done:** Re-read every file you created or modified once checking specifically for: (1) `while True` loops missing a sleep/backoff on the fallthrough path or on rate-limit errors, (2) date/time/timezone math edge cases, (3) background threads/sockets/sessions leaked without a stop signal or `close()`, (4) mismatched User-Agent/TLS/headers across HTTP and WebSocket clients, and (5) dead/uncalled methods.
+"""
+
+DEFAULT_HARNESSES = {
+    "default": {
+        "note": "standard harness for frontier models (Claude, Antigravity, Codex, Gemini) — zero extra overhead",
+        "addendum": "",
+        "after_edit": False,
+        "on_stop": False,
+    },
+    "local": {
+        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — context discipline, AST edit checks, and 1-shot test + dead-code Stop gate",
+        "addendum": LOCAL_HARNESS_ADDENDUM,
+        "after_edit": True,
+        "on_stop": True,
+    },
+}
+
+
+def get_harnesses(cfg: dict) -> dict:
+    return _merge(DEFAULT_HARNESSES, (cfg or {}).get("harnesses", {}))
+
+
+def resolve_harness(cfg: dict, bp: dict) -> tuple:
+    """Return (harness_name, harness_dict) for a blueprint."""
+    harnesses = get_harnesses(cfg)
+    hname = str((bp or {}).get("harness") or "default").strip() or "default"
+    if hname not in harnesses:
+        return "default", harnesses["default"]
+    return hname, harnesses[hname]
+
+
+def harness_hook_command(mode: str, profile: str) -> str:
+    argv = [sys.executable, str(Path(__file__).resolve()), "harness", "check", mode, "--profile", profile]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
 
 
 def suggest(word, options) -> str:
@@ -1330,6 +1377,7 @@ def build_plan(cfg, name, cwd, api_key_flag=None):
                         f"Add it with 'cell provider add' or fix the blueprint with 'cell edit'.")
     key, key_src = resolve_key(cfg, bp, providers, api_key_flag)
     model = bp.get("model", "")
+    harness_name, harness_spec = resolve_harness(cfg, bp)
     plan = {
         "name": name,
         "runtime": rt_name,
@@ -1337,6 +1385,8 @@ def build_plan(cfg, name, cwd, api_key_flag=None):
         "provider": provider,
         "prov": prov,
         "model": model,
+        "harness": harness_name,
+        "harness_spec": harness_spec,
         "env_dir": instance_dir(cwd, rt_name, name),
         "key": key or "",
         "key_src": key_src,
@@ -1460,6 +1510,29 @@ def planned_settings(plan, cfg, existing: dict, meta: dict):
                                               for h in (e.get("hooks") or []) if isinstance(h, dict)))]
     ss.append({"matcher": "", "hooks": [{"type": "command", "command": tcmd}]})
     hooks["SessionStart"] = ss
+
+    # Per-blueprint harness hooks (only attached when this blueprint's harness enables them; default = none)
+    hname = plan.get("harness") or "default"
+    hspec = plan.get("harness_spec") or {}
+    for ev_key in ("PostToolUse", "Stop"):
+        if ev_key in hooks:
+            cleaned = [e for e in (hooks.get(ev_key) or [])
+                       if not (isinstance(e, dict) and any(" harness check " in str(h.get("command") or "")
+                                                           for h in (e.get("hooks") or []) if isinstance(h, dict)))]
+            if cleaned:
+                hooks[ev_key] = cleaned
+            else:
+                hooks.pop(ev_key, None)
+    if hspec.get("after_edit"):
+        hooks.setdefault("PostToolUse", []).append({
+            "matcher": "Write|Edit|MultiEdit",
+            "hooks": [{"type": "command", "command": harness_hook_command("--after-edit", hname)}],
+        })
+    if hspec.get("on_stop"):
+        hooks.setdefault("Stop", []).insert(0, {
+            "matcher": "",
+            "hooks": [{"type": "command", "command": harness_hook_command("--on-stop", hname)}],
+        })
     if hooks:
         s["hooks"] = hooks
     else:
@@ -1567,35 +1640,57 @@ def copy_seed(plan):
 
 def write_persona(plan):
     """Template name -> file content; file path -> symlink (copy on
-    platforms without symlinks) so one shared file stays the source of truth."""
+    platforms without symlinks) so one shared file stays the source of truth.
+    When the blueprint uses a harness with an addendum (e.g. 'local'), writes a
+    merged per-env copy so the addendum applies only to this blueprint."""
     persona = plan["persona"]
+    addendum = str((plan.get("harness_spec") or {}).get("addendum") or "").strip()
     target = project_persona_file(plan["env_dir"].parent, plan["rt"], plan["name"])
     if target is not None:
         return write_project_persona(plan, target)
-    if not persona:
+    if not persona and not addendum:
         return
     pf = plan["env_dir"] / (plan["rt"].get("persona_file") or "AGENTS.md")
     pf.parent.mkdir(parents=True, exist_ok=True)
-    src = Path(persona).expanduser()
-    if src.is_file():
-        src = src.resolve()
-        if pf.is_symlink() and pf.resolve() == src:
+    if not addendum:
+        src = Path(persona).expanduser()
+        if src.is_file():
+            src = src.resolve()
+            if pf.is_symlink() and pf.resolve() == src:
+                return
+            if pf.exists() or pf.is_symlink():
+                pf.unlink()
+            try:
+                pf.symlink_to(src)
+            except (OSError, NotImplementedError):
+                shutil.copy2(src, pf)
             return
-        if pf.exists() or pf.is_symlink():
+        text, _ = resolve_template(persona)
+        if text is None:
+            raise CellError(f"persona '{persona}' is neither a template ({', '.join(template_names())}) "
+                            f"nor an existing file")
+        if pf.is_symlink():
             pf.unlink()
-        try:
-            pf.symlink_to(src)
-        except (OSError, NotImplementedError):
-            shutil.copy2(src, pf)
+        if not pf.exists() or pf.read_text(encoding="utf-8") != text.rstrip("\n") + "\n":
+            pf.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
         return
-    text, _ = resolve_template(persona)
-    if text is None:
-        raise CellError(f"persona '{persona}' is neither a template ({', '.join(template_names())}) "
-                        f"nor an existing file")
+
+    base = ""
+    if persona:
+        src = Path(persona).expanduser()
+        if src.is_file():
+            base = src.read_text(encoding="utf-8").rstrip("\n")
+        else:
+            t_body, _ = resolve_template(persona)
+            if t_body is None:
+                raise CellError(f"persona '{persona}' is neither a template ({', '.join(template_names())}) "
+                                f"nor an existing file")
+            base = t_body.rstrip("\n")
+    merged = (f"{base}\n\n{addendum}\n" if base else f"{addendum}\n")
     if pf.is_symlink():
         pf.unlink()
-    if not pf.exists() or pf.read_text(encoding="utf-8") != text.rstrip("\n") + "\n":
-        pf.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+    if not pf.exists() or pf.read_text(encoding="utf-8") != merged:
+        pf.write_text(merged, encoding="utf-8")
 
 
 def cell_wrote(path: Path) -> bool:
@@ -3572,6 +3667,16 @@ def cmd_add(args, cfg):
         "permissions": permissions,
         "hooks": _hooks_default(cfg),
     }
+    harness_arg = getattr(args, "harness", None)
+    if harness_arg is None:
+        harness_arg = prov.get("default_harness") or ""
+    if harness_arg:
+        harnesses = get_harnesses(cfg)
+        if harness_arg not in harnesses:
+            raise CellError(f"unknown harness '{harness_arg}'.{suggest(harness_arg, harnesses)} "
+                            f"Known: {', '.join(sorted(harnesses))}")
+        if harness_arg != "default":
+            bp["harness"] = harness_arg
     if getattr(args, "fallback", None):
         bp["fallback"] = check_fallback(cfg, name, args.fallback)
     cfg["blueprints"][name] = bp
@@ -3605,6 +3710,7 @@ def describe_blueprint(name, bp, cfg):
     print(f"  auth         {auth}")
     print(f"  persona      {bp.get('persona') or '-'}")
     print(f"  permissions  {bp.get('permissions') or '(runtime default)'}")
+    print(f"  harness      {bp.get('harness') or 'default'}")
     print(f"  fallback     {bp.get('fallback') or '-'}" + ("   (takes over when this one hits a rate limit)" if bp.get("fallback") else ""))
     print(f"  hooks        {hk or '(none configured: cell hooks set …)'}")
 
@@ -3661,6 +3767,17 @@ def cmd_edit(args, cfg):
             raise CellError(f"permissions must be one of: {', '.join(PERMISSION_NAMES)} (or '' to clear)")
         bp["permissions"] = args.permissions
         changed.append("permissions")
+    if getattr(args, "harness", None) is not None:
+        harnesses = get_harnesses(cfg)
+        hval = args.harness.strip()
+        if not hval or hval == "default":
+            bp.pop("harness", None)
+        else:
+            if hval not in harnesses:
+                raise CellError(f"unknown harness '{hval}'.{suggest(hval, harnesses)} "
+                                f"Known: {', '.join(sorted(harnesses))}")
+            bp["harness"] = hval
+        changed.append("harness")
     if getattr(args, "fallback", None) is not None:
         if args.fallback:
             bp["fallback"] = check_fallback(cfg, args.name, args.fallback)
@@ -3686,8 +3803,8 @@ def cmd_edit(args, cfg):
     if not changed:
         describe_blueprint(args.name, bp, cfg)
         print(f"\nchange with: cell edit {args.name} --model M | --provider P | --runtime R | --persona T|FILE\n"
-              f"             --permissions {'|'.join(PERMISSION_NAMES)} ('' clears) | --login | --api-key-env VAR\n"
-              f"             --fallback NAME ('' clears) | --no-hooks [EVENT…] | --hooks [EVENT…]")
+              f"             --permissions {'|'.join(PERMISSION_NAMES)} ('' clears) | --harness {'|'.join(sorted(get_harnesses(cfg)))}\n"
+              f"             --login | --api-key-env VAR | --fallback NAME ('' clears) | --no-hooks [EVENT…] | --hooks [EVENT…]")
         return
     rt, prov = runtimes.get(bp.get("runtime")) or {}, providers.get(bp.get("provider")) or {}
     if rt.get("config") == "claude" and bp.get("provider") != "anthropic" and not prov.get("base_url"):
@@ -3724,6 +3841,7 @@ def cmd_list(args, cfg):
             state = "NO KEY"
         target = "/".join(x for x in (bp.get("provider", ""), bp.get("model", "")) if x)
         print(f"  {name:<16} {bp.get('runtime',''):<11} {target}  [{state}]"
+              + (f"  harness: {bp['harness']}" if bp.get("harness") and bp["harness"] != "default" else "")
               + (f"  fallback: {bp['fallback']}" if bp.get("fallback") else ""))
 
 
@@ -3786,6 +3904,16 @@ def _print_plan(plan, cmd, env, fresh_note=True, cfg=None):
     print(f"model        {plan['model'] or '(runtime default)'}")
     if plan["permissions"]:
         print(f"permissions  {plan['permissions']}")
+    if plan.get("harness") and plan["harness"] != "default":
+        hspec = plan.get("harness_spec") or {}
+        parts = []
+        if hspec.get("addendum"):
+            parts.append("addendum")
+        if hspec.get("after_edit"):
+            parts.append("AST edit check")
+        if hspec.get("on_stop"):
+            parts.append("test + dead-code Stop gate")
+        print(f"harness      {plan['harness']}" + (f"  ({', '.join(parts)})" if parts else ""))
     if plan["persona"]:
         copy = project_persona_file(env_dir.parent, rt, plan["name"])
         print(f"persona      {plan['persona']}" + (f"  -> copied to {copy}" if copy else ""))
@@ -5151,6 +5279,439 @@ def ensure_howto_skill():
 
 
 # --------------------------------------------------------------------------
+# Per-blueprint harness checkers (cell harness list|show|check)
+# Runs deterministic AST + dead-symbol + new-module-test checks ONLY for
+# blueprints whose harness enables them (e.g. 'local' for qwen/Strata/Ollama).
+# --------------------------------------------------------------------------
+
+_HARNESS_CODE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs"}
+_HARNESS_WAIT_CALLS = {
+    "sleep", "wait", "select", "recv", "accept", "read", "readline", "input",
+    "poll", "get", "join", "acquire", "run_forever", "serve_forever",
+    "handle_request", "communicate", "wait_for", "next",
+}
+_HARNESS_RAND_CALLS = {"uniform", "randint", "randrange", "gauss", "random"}
+_HARNESS_LOG_CALLS = {"debug", "info", "warning", "warn", "error", "print"}
+_HARNESS_STOP_NAMES = {"event", "stop", "cancel", "shutdown", "abort", "done", "closed", "quit"}
+_HARNESS_DEAD_SKIP = {
+    "main", "setUp", "tearDown", "setUpClass", "tearDownClass",
+    "do_GET", "do_POST", "do_PUT", "do_DELETE", "log_message",
+}
+
+
+def _harness_cache_dir() -> Path:
+    d = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / APP / "harness"
+    d.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(d, 0o700)
+    return d
+
+
+def _harness_session_file(sid: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid or "default")[:64] or "default"
+    return _harness_cache_dir() / f"{safe}.json"
+
+
+def _harness_record_touch(sid: str, path: Path):
+    if not sid:
+        return
+    sf = _harness_session_file(sid)
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+        files = data.get("files") if isinstance(data.get("files"), list) else []
+    except (OSError, ValueError):
+        files = []
+    s = str(path.resolve())
+    if s not in files:
+        files.append(s)
+    with contextlib.suppress(OSError):
+        arm_write(sf, json.dumps({"files": files[-200:], "at": time.time()}).encode("utf-8"))
+
+
+def _harness_pop_touched(sid: str) -> list:
+    if not sid:
+        return []
+    sf = _harness_session_file(sid)
+    if not sf.is_file():
+        return []
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8"))
+        files = [Path(f) for f in (data.get("files") or []) if isinstance(f, str)]
+    except (OSError, ValueError):
+        files = []
+    with contextlib.suppress(OSError):
+        sf.unlink()
+    return [p for p in files if p.is_file()]
+
+
+def _is_test_path(p: Path) -> bool:
+    name = p.name.lower()
+    parts = {part.lower() for part in p.parts}
+    if "tests" in parts or "__tests__" in parts:
+        return True
+    return (name.startswith("test_") or name.endswith("_test.py") or ".test." in name
+            or ".spec." in name or name == "conftest.py")
+
+
+def _call_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _expr_has_call(node: ast.AST, names: set) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and _call_name(sub.func) in names:
+            return True
+    return False
+
+
+def _stmt_paces_or_exits(stmt: ast.AST) -> bool:
+    """True when a statement on the main fallthrough path sleeps, blocks, or exits the loop."""
+    if isinstance(stmt, (ast.Break, ast.Return, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.Expr) and _expr_has_call(stmt.value, _HARNESS_WAIT_CALLS):
+        return True
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and stmt.value is not None:
+        return _expr_has_call(stmt.value, _HARNESS_WAIT_CALLS)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return any(_stmt_paces_or_exits(s) for s in stmt.body)
+    if isinstance(stmt, ast.Try):
+        return any(_stmt_paces_or_exits(s) for s in stmt.body)
+    if isinstance(stmt, ast.If) and stmt.orelse:
+        return (any(_stmt_paces_or_exits(s) for s in stmt.body)
+                and any(_stmt_paces_or_exits(s) for s in stmt.orelse))
+    return False
+
+
+def _check_block_rand_log_sleep(stmts: list, path: Path, out: list):
+    for i in range(len(stmts) - 1):
+        a, b = stmts[i], stmts[i + 1]
+        if (isinstance(a, ast.Expr) and isinstance(a.value, ast.Call)
+                and _call_name(a.value.func) in _HARNESS_LOG_CALLS
+                and _expr_has_call(a.value, _HARNESS_RAND_CALLS)
+                and isinstance(b, ast.Expr) and isinstance(b.value, ast.Call)
+                and _call_name(b.value.func) == "sleep"
+                and _expr_has_call(b.value, _HARNESS_RAND_CALLS)):
+            out.append(f"{path.name}:{a.lineno}: logs random delay then sleeps a second random call (store delay in a variable first)")
+
+
+def harness_ast_findings(path: Path) -> list:
+    """High-precision single-file AST defect checks for Python code files."""
+    if path.suffix != ".py" or _is_test_path(path) or not path.is_file():
+        return []
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(path))
+    except (OSError, SyntaxError):
+        return []
+    findings = []
+
+    imports_ws = any(
+        (isinstance(n, ast.Import) and any(a.name == "websockets" for a in n.names))
+        or (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "websockets")
+        for n in ast.walk(tree)
+    )
+
+    for node in ast.walk(tree):
+        # 1. Unthrottled while True fallthrough
+        if isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value is True:
+            if node.body and not any(_stmt_paces_or_exits(s) for s in node.body):
+                findings.append(
+                    f"{path.name}:{node.lineno}: `while True:` has a fallthrough path with no sleep/wait/break "
+                    f"(verify it cannot spin-hammer inside an active window or after errors)"
+                )
+
+        # 2. websockets.connect without user_agent_header
+        if isinstance(node, ast.Call):
+            is_ws = (isinstance(node.func, ast.Attribute) and node.func.attr == "connect"
+                     and isinstance(node.func.value, ast.Name) and node.func.value.id == "websockets") or (
+                         imports_ws and isinstance(node.func, ast.Name) and node.func.id == "connect")
+            if is_ws:
+                kw_names = {k.arg for k in node.keywords if k.arg}
+                if "user_agent_header" not in kw_names:
+                    findings.append(
+                        f"{path.name}:{node.lineno}: `websockets.connect()` without `user_agent_header` sends "
+                        f"default Python/websockets User-Agent (pass a matching browser UA or use curl_cffi WS)"
+                    )
+
+        # 3. Daemon thread + timed join without any stop/cancel/Event signal in function
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            daemon_lines = []
+            has_timed_join = False
+            has_stop_signal = False
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    cn = _call_name(sub.func)
+                    if cn == "Thread" and any(k.arg == "daemon" and isinstance(k.value, ast.Constant)
+                                              and k.value.value is True for k in sub.keywords):
+                        daemon_lines.append(sub.lineno)
+                    elif cn == "join" and any(k.arg == "timeout" for k in sub.keywords):
+                        has_timed_join = True
+                    elif cn in ("Event", "set", "stop", "cancel", "shutdown"):
+                        has_stop_signal = True
+                elif isinstance(sub, ast.Name) and any(tok in sub.id.lower() for tok in _HARNESS_STOP_NAMES):
+                    has_stop_signal = True
+                elif isinstance(sub, ast.Attribute) and any(tok in sub.attr.lower() for tok in _HARNESS_STOP_NAMES):
+                    has_stop_signal = True
+            if daemon_lines and has_timed_join and not has_stop_signal:
+                findings.append(
+                    f"{path.name}:{daemon_lines[0]}: daemon Thread in `{node.name}()` is joined with a timeout "
+                    f"but has no Event/stop signal (thread will leak running in the background)"
+                )
+
+        # 4. Log random delay then sleep a different random delay
+        for attr in ("body", "orelse", "finalbody"):
+            stmts = getattr(node, attr, None)
+            if isinstance(stmts, list) and len(stmts) >= 2:
+                _check_block_rand_log_sleep(stmts, path, findings)
+
+    return findings
+
+
+def harness_dead_symbols(pkg_dir: Path, project_root: Path = None) -> list:
+    """Find functions, classes, or methods defined inside a Python package that are
+    never referenced anywhere in that package or in the project's tests/."""
+    if not pkg_dir.is_dir():
+        return []
+    py_files = sorted(p for p in pkg_dir.glob("*.py") if p.is_file() and not _is_test_path(p))
+    if len(py_files) < 2 and not (pkg_dir / "__init__.py").is_file():
+        return []
+
+    defs = []   # (file_name, lineno, sym_name)
+    refs = set()
+
+    def _collect_refs(tree: ast.AST):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name):
+                refs.add(n.id)
+            elif isinstance(n, ast.Attribute):
+                refs.add(n.attr)
+            elif isinstance(n, ast.ImportFrom):
+                for a in n.names:
+                    refs.add(a.name)
+            elif isinstance(n, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "__all__" for t in n.targets):
+                    for sub in ast.walk(n.value):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            refs.add(sub.value)
+
+    for pf in py_files:
+        try:
+            tree = ast.parse(pf.read_text(encoding="utf-8", errors="replace"), filename=str(pf))
+        except (OSError, SyntaxError):
+            continue
+        _collect_refs(tree)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nm = node.name
+                if not nm.startswith("__") and not nm.startswith("cmd_") and nm not in _HARNESS_DEAD_SKIP:
+                    defs.append((pf.name, node.lineno, nm))
+            elif isinstance(node, ast.ClassDef):
+                cname = node.name
+                if not cname.startswith("__"):
+                    defs.append((pf.name, node.lineno, cname))
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        mn = item.name
+                        if not mn.startswith("__") and mn not in _HARNESS_DEAD_SKIP:
+                            defs.append((pf.name, item.lineno, mn))
+
+    # Also scan project tests/ and sibling test_*.py so tested public APIs count as used
+    roots = []
+    if project_root and project_root.is_dir():
+        if (project_root / "tests").is_dir():
+            roots.extend((project_root / "tests").rglob("*.py"))
+        roots.extend(project_root.glob("test_*.py"))
+    for tf in roots[:200]:
+        try:
+            _collect_refs(ast.parse(tf.read_text(encoding="utf-8", errors="replace"), filename=str(tf)))
+        except (OSError, SyntaxError):
+            continue
+
+    dead = []
+    seen = set()
+    for fname, lineno, sym in defs:
+        if sym not in refs and (fname, sym) not in seen:
+            seen.add((fname, sym))
+            dead.append(f"{fname}:{lineno} `{sym}`")
+    return dead
+
+
+def harness_check_files(files: list, project_root: Path = None) -> dict:
+    """Run AST checks, package dead-symbol checks, and missing-test checks on a set of files."""
+    resolved = [Path(f).resolve() for f in files if Path(f).is_file()]
+    ast_issues = []
+    code_files = []
+    test_files = []
+    pkg_dirs = set()
+    for p in resolved:
+        if _is_test_path(p):
+            test_files.append(p)
+            continue
+        if p.suffix in _HARNESS_CODE_EXTS and p.name != "__init__.py":
+            code_files.append(p)
+        if p.suffix == ".py":
+            ast_issues.extend(harness_ast_findings(p))
+            if (p.parent / "__init__.py").is_file() or len(list(p.parent.glob("*.py"))) >= 2:
+                if project_root is None or p.parent != project_root.resolve():
+                    pkg_dirs.add(p.parent)
+
+    dead = []
+    for pd in sorted(pkg_dirs):
+        for sym in harness_dead_symbols(pd, project_root=project_root):
+            dead.append(f"{pd.name}/{sym}")
+
+    missing_tests = ""
+    if code_files and not test_files:
+        # Check if a matching test file already exists in project_root/tests/
+        has_matching = False
+        if project_root and (project_root / "tests").is_dir():
+            pkg_names = {p.parent.name for p in code_files} | {p.stem for p in code_files}
+            for tf in (project_root / "tests").rglob("*.py"):
+                if any(pn.lower() in tf.name.lower() for pn in pkg_names if len(pn) >= 3):
+                    has_matching = True
+                    break
+        if not has_matching:
+            sample = ", ".join(p.name for p in code_files[:5])
+            if len(code_files) > 5:
+                sample += f" (+{len(code_files) - 5} more)"
+            missing_tests = (
+                f"No unit test file exists or was updated for new/edited code ({sample}). "
+                f"Write focused unit tests covering boundary math, error/retry paths, and cleanup, "
+                f"and run them directly by name."
+            )
+    return {"ast": ast_issues, "dead": dead, "missing_tests": missing_tests}
+
+
+def cmd_harness(args, cfg):
+    action = args.action or "list"
+    harnesses = get_harnesses(cfg)
+
+    if action == "list":
+        bps = cfg.get("blueprints") or {}
+        used_by = {}
+        for bname, bp in sorted(bps.items()):
+            h = bp.get("harness") or "default"
+            used_by.setdefault(h, []).append(bname)
+        for hname, hspec in sorted(harnesses.items()):
+            flags = []
+            if hspec.get("addendum"):
+                flags.append("addendum")
+            if hspec.get("after_edit"):
+                flags.append("after-edit AST")
+            if hspec.get("on_stop"):
+                flags.append("Stop test+dead-code gate")
+            users = ", ".join(used_by.get(hname, [])) or "none"
+            print(f"  {hname:<12} [{', '.join(flags) or 'minimal'}]  blueprints: {users}")
+            if hspec.get("note"):
+                print(f"               {hspec['note']}")
+        print("\nassign to a blueprint: cell edit <name> --harness local   (or: --harness default)")
+        return 0
+
+    if action == "show":
+        target = (args.paths[0] if getattr(args, "paths", None) else "local")
+        if target not in harnesses:
+            raise CellError(f"unknown harness '{target}'.{suggest(target, harnesses)} "
+                            f"Known: {', '.join(sorted(harnesses))}")
+        h = harnesses[target]
+        print(f"harness     {target}")
+        print(f"note        {h.get('note') or '-'}")
+        print(f"after_edit  {bool(h.get('after_edit'))}")
+        print(f"on_stop     {bool(h.get('on_stop'))}")
+        if h.get("addendum"):
+            print("\n--- persona addendum ---")
+            print(h["addendum"].rstrip())
+        return 0
+
+    if action == "check":
+        # Hook mode (--after-edit / --on-stop) vs manual folder/file check
+        if args.after_edit or args.on_stop:
+            ev = {}
+            if not sys.stdin.isatty():
+                try:
+                    raw = sys.stdin.read()
+                    if raw.strip():
+                        ev = json.loads(raw)
+                except (OSError, ValueError):
+                    ev = {}
+            sid = str(ev.get("session_id") or "")
+            proj_root = Path(str(ev.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()))
+            if args.after_edit:
+                ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+                fp = str(ti.get("file_path") or ti.get("path") or "").strip()
+                if not fp:
+                    return 0
+                fpath = Path(fp)
+                if not fpath.is_absolute():
+                    fpath = proj_root / fpath
+                _harness_record_touch(sid, fpath)
+                issues = harness_ast_findings(fpath)
+                if issues:
+                    msg = "cell harness (local) caught potential bug(s) right after edit:\n" + "\n".join(
+                        f"- {x}" for x in issues[:8])
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
+                return 0
+            # --on-stop: 1-shot gate (NEVER blocks when stop_hook_active is True)
+            if ev.get("stop_hook_active"):
+                return 0
+            touched = _harness_pop_touched(sid)
+            if not touched:
+                return 0
+            res = harness_check_files(touched, project_root=proj_root)
+            reasons = []
+            if res["missing_tests"]:
+                reasons.append(res["missing_tests"])
+            if res["dead"]:
+                reasons.append("Dead/unreferenced symbols in new package: " + ", ".join(res["dead"][:10]))
+            if res["ast"]:
+                reasons.append("AST issues:\n" + "\n".join(f"  - {x}" for x in res["ast"][:8]))
+            if reasons:
+                print(json.dumps({
+                    "decision": "block",
+                    "reason": "cell harness (local) pre-finish check — fix before concluding:\n"
+                              + "\n".join(f"- {r}" for r in reasons),
+                }))
+            return 0
+
+        # Manual CLI check: cell harness check [PATH...]
+        targets = [Path(p) for p in (args.paths or [str(Path.cwd())])]
+        files = []
+        proj_root = Path.cwd()
+        for t in targets:
+            if t.is_dir():
+                if (t.parent / "tests").is_dir():
+                    proj_root = t.parent
+                elif (t / "tests").is_dir():
+                    proj_root = t
+                files.extend(p for p in sorted(t.rglob("*.py")) if "__pycache__" not in p.parts)
+            elif t.is_file():
+                files.append(t)
+            else:
+                raise CellError(f"path not found: {t}")
+        res = harness_check_files(files, project_root=proj_root)
+        total = len(res["ast"]) + len(res["dead"]) + (1 if res["missing_tests"] else 0)
+        if not total:
+            print(f"harness check: clean ({len(files)} file(s) scanned)")
+            return 0
+        if res["ast"]:
+            print("AST findings:")
+            for x in res["ast"]:
+                print(f"  - {x}")
+        if res["dead"]:
+            print("Dead / unreferenced symbols:")
+            for x in res["dead"]:
+                print(f"  - {x}")
+        if res["missing_tests"]:
+            print(f"Missing tests:\n  - {res['missing_tests']}")
+        return 1
+
+    raise CellError(f"unknown harness action '{action}'")
+
+
+# --------------------------------------------------------------------------
 # Never-forget task board (.cell-task.md) & fresh-context loop (cell task / cell loop)
 # --------------------------------------------------------------------------
 
@@ -5853,6 +6414,14 @@ Never-forget task board & fresh-context loop (cell task / cell loop):
     cell task clear                     remove .cell-task.md (asks first)
     cell loop qwen                      run 1 step per fresh context until done
     cell loop qwen "Build X" --max-runs 12
+
+Per-blueprint model harnesses (cell harness):
+  Give each model the harness it needs without touching your other blueprints:
+    cell harness list                   see available harnesses (default, local)
+    cell harness show local             see the rules & checks of a harness
+    cell edit qwen --harness local      turn on local-LLM discipline + AST + test gate
+    cell edit max --harness default     keep frontier models clean & untouched
+    cell harness check ./my_pkg         run the AST + dead-code + test check manually
 
 Search past chats inside a chat (/recall):
   Type '/recall' or ask "check my earlier chat about X" — the agent searches
@@ -16034,6 +16603,7 @@ def build_parser():
     sp.add_argument("--persona", help="template name (cell templates list) or a file path")
     sp.add_argument("--permissions", choices=PERMISSION_NAMES, help="bypass = never ask (claude: bypassPermissions, kimi: --auto, "
                                                                    "antigravity: --dangerously-skip-permissions)")
+    sp.add_argument("--harness", metavar="PROFILE", help="per-blueprint harness profile (e.g. default, local; see 'cell harness list')")
     sp.add_argument("--fallback", metavar="NAME", help="blueprint that takes over when this one hits a rate limit")
     sp.add_argument("--force", action="store_true", help="replace an existing blueprint")
 
@@ -16047,6 +16617,7 @@ def build_parser():
     sp.add_argument("--login", action="store_true")
     sp.add_argument("--persona")
     sp.add_argument("--permissions", help=f"one of {', '.join(PERMISSION_NAMES)} or ''")
+    sp.add_argument("--harness", metavar="PROFILE", help="per-blueprint harness profile (default, local, or '' to reset)")
     sp.add_argument("--fallback", metavar="NAME", help="blueprint that takes over on a rate limit ('' clears)")
     sp.add_argument("--no-hooks", nargs="*", metavar="EVENT", default=None, help="disable hooks (all, or the named events)")
     sp.add_argument("--hooks", nargs="*", metavar="EVENT", default=None, help="enable hooks (all, or the named events)")
@@ -16298,6 +16869,16 @@ def build_parser():
     sp.add_argument("--port", type=int, default=UI_PORT, metavar="N", help=f"port on 127.0.0.1 (default {UI_PORT})")
     sp.add_argument("--no-open", action="store_true", help="print the link, do not start a browser")
 
+    sp = sub.add_parser("harness", help="per-blueprint model harnesses (default, local): list, show, check",
+                        description="Tailor instructions and automated checks per blueprint so local/smaller models "
+                                    "(e.g. qwen on Strata) get extra guardrails without changing frontier blueprints "
+                                    "(max, agy).")
+    sp.add_argument("action", nargs="?", choices=["list", "show", "check"], help="list (default) | show NAME | check [PATH…]")
+    sp.add_argument("paths", nargs="*", help="show: harness name; check: files or folders to scan")
+    sp.add_argument("--profile", default="local", help="check: harness profile name")
+    sp.add_argument("--after-edit", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--on-stop", action="store_true", help=argparse.SUPPRESS)
+
     sp = sub.add_parser("task", help="live folder task board (.cell-task.md), re-injected on start/clear/compact",
                         description="Keeps a small per-folder task board (.cell-task.md, never committed to git). "
                                     "Claude Code envs automatically re-inject it on startup, /clear, and after "
@@ -16350,7 +16931,7 @@ COMMANDS = {
     "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "howto": cmd_howto,
     "update": cmd_update, "hook-bridge": cmd_hook_bridge, "statusline": cmd_statusline,
     "mcp": cmd_mcp, "usage": cmd_usage, "switch": cmd_switch, "ui": cmd_ui,
-    "task": cmd_task, "loop": cmd_loop,
+    "task": cmd_task, "loop": cmd_loop, "harness": cmd_harness,
 }
 
 
@@ -16413,6 +16994,9 @@ def main():
         unknown = [u for u in (unknown or []) if u.startswith("-")]
     elif args.cmd == "loop":               # 'loop qwen --reset "goal"': allow flags anywhere around target/goal
         args.target = list(args.target or []) + [u for u in (unknown or []) if not u.startswith("-")]
+        unknown = [u for u in (unknown or []) if u.startswith("-")]
+    elif args.cmd == "harness":            # 'harness check --profile local PATH': allow flags anywhere
+        args.paths = list(args.paths or []) + [u for u in (unknown or []) if not u.startswith("-")]
         unknown = [u for u in (unknown or []) if u.startswith("-")]
     if args.cmd in ("arm", "mcp"):         # arm_argv / mcp_argv put text, keys and a command's own arguments after --
         args.tail, extra = extra or [], None

@@ -4024,4 +4024,176 @@ class TaskAndLoopTests(FakeHome):
             sys.argv = old_argv
 
 
+class HarnessTests(FakeHome):
+    """Per-blueprint model harnesses: local gets addendum + AST + Stop gate; default (max/agy) stays untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.proj = self.home / "work" / "hproj"
+        self.proj.mkdir(parents=True)
+        os.chdir(self.proj)
+
+    def test_local_harness_isolates_persona_and_hooks_from_default_blueprints(self):
+        self.cfg["blueprints"]["qwen"] = {
+            "runtime": "claude", "provider": "ollama", "model": "qwen4",
+            "persona": str(self.persona), "harness": "local",
+        }
+        self.cfg["blueprints"]["agy"] = {
+            "runtime": "antigravity", "provider": "google", "auth": "login",
+            "persona": str(self.persona),
+        }
+        cell.save_config(self.cfg)
+
+        # max (default harness) keeps symlink to global CLAUDE.md and gets ZERO harness hooks
+        plan_max = cell.build_plan(self.cfg, "max", self.proj)
+        self.assertEqual(plan_max["harness"], "default")
+        cell.write_instance(plan_max, self.cfg, self.proj)
+        max_md = self.proj / ".claude-env-max" / "CLAUDE.md"
+        self.assertTrue(max_md.is_symlink())
+        max_settings = json.loads((self.proj / ".claude-env-max" / "settings.json").read_text())
+        self.assertNotIn("harness check", json.dumps(max_settings))
+
+        # agy (default harness) gets ZERO local-harness addendum
+        plan_agy = cell.build_plan(self.cfg, "agy", self.proj)
+        cell.write_instance(plan_agy, self.cfg, self.proj)
+        agy_md = (self.proj / ".agents" / "rules" / "cell-agy.md").read_text()
+        self.assertNotIn("harness: local", agy_md)
+
+        # qwen (local harness) gets merged CLAUDE.md with addendum + PostToolUse & Stop harness hooks
+        plan_qwen = cell.build_plan(self.cfg, "qwen", self.proj)
+        self.assertEqual(plan_qwen["harness"], "local")
+        cell.write_instance(plan_qwen, self.cfg, self.proj)
+        qwen_md = self.proj / ".claude-env-qwen" / "CLAUDE.md"
+        self.assertFalse(qwen_md.is_symlink())
+        qwen_text = qwen_md.read_text()
+        self.assertIn("# Persona", qwen_text)
+        self.assertIn("Local-Model Working Discipline (harness: local)", qwen_text)
+        self.assertNotIn("harness: local", self.persona.read_text(), "shared CLAUDE.md is never modified")
+        qwen_settings = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertIn("--after-edit --profile local", json.dumps(qwen_settings["hooks"]["PostToolUse"]))
+        self.assertIn("--on-stop --profile local", json.dumps(qwen_settings["hooks"]["Stop"]))
+
+        # Switching qwen back to default removes harness hooks and restores the symlink
+        self.cfg["blueprints"]["qwen"].pop("harness", None)
+        plan_q2 = cell.build_plan(self.cfg, "qwen", self.proj)
+        cell.write_instance(plan_q2, self.cfg, self.proj)
+        self.assertTrue(qwen_md.is_symlink())
+        qwen_s2 = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
+        self.assertNotIn("harness check", json.dumps(qwen_s2))
+
+    def test_strata_provider_defaults_new_blueprints_to_local_harness(self):
+        quiet(cell.cmd_add, blueprint_args("localq", runtime="claude", provider="strata",
+                                           model="qwen4-35b-a3b-balanced", login=False), self.cfg)
+        self.assertEqual(self.cfg["blueprints"]["localq"].get("harness"), "local")
+        quiet(cell.cmd_add, blueprint_args("plain", runtime="claude", provider="anthropic",
+                                           model="opus", login=True), self.cfg)
+        self.assertNotIn("harness", self.cfg["blueprints"]["plain"])
+
+    def test_harness_ast_dead_code_and_one_shot_stop_gate(self):
+        pkg = self.proj / "demo_pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("")
+        bad_file = pkg / "worker.py"
+        bad_file.write_text(
+            "import logging, random, threading, time, websockets\n"
+            "logger = logging.getLogger(__name__)\n"
+            "class UnusedErr(RuntimeError): pass\n"
+            "def dead_helper(): return 1\n"
+            "async def open_ws(url):\n"
+            "    return await websockets.connect(url, additional_headers={'Origin': 'https://x.test'})\n"
+            "def spawn():\n"
+            "    t = threading.Thread(target=lambda: time.sleep(60), daemon=True)\n"
+            "    t.start()\n"
+            "    t.join(timeout=2)\n"
+            "def watch(flag):\n"
+            "    while True:\n"
+            "        if flag:\n"
+            "            logger.info('wait %.0f', random.uniform(1, 5))\n"
+            "            time.sleep(random.uniform(1, 5))\n"
+            "            continue\n"
+            "        spawn()\n"
+        )
+        # Single-file after-edit hook records touch and flags all 4 AST defects
+        old_in = sys.stdin
+        buf = io.StringIO()
+        try:
+            sys.stdin = io.StringIO(json.dumps({
+                "session_id": "sess-h1", "cwd": str(self.proj),
+                "tool_input": {"file_path": str(bad_file)},
+            }))
+            with contextlib.redirect_stdout(buf):
+                cell.cmd_harness(Namespace(action="check", paths=[], profile="local",
+                                           after_edit=True, on_stop=False), self.cfg)
+        finally:
+            sys.stdin = old_in
+        out_edit = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("while True:", out_edit)
+        self.assertIn("user_agent_header", out_edit)
+        self.assertIn("daemon Thread", out_edit)
+        self.assertIn("logs random delay", out_edit)
+
+        # First Stop hook blocks ONCE with missing tests + dead symbols + AST issues
+        buf2 = io.StringIO()
+        try:
+            sys.stdin = io.StringIO(json.dumps({
+                "session_id": "sess-h1", "cwd": str(self.proj), "stop_hook_active": False,
+            }))
+            with contextlib.redirect_stdout(buf2):
+                cell.cmd_harness(Namespace(action="check", paths=[], profile="local",
+                                           after_edit=False, on_stop=True), self.cfg)
+        finally:
+            sys.stdin = old_in
+        stop_out = json.loads(buf2.getvalue())
+        self.assertEqual(stop_out["decision"], "block")
+        self.assertIn("No unit test file", stop_out["reason"])
+        self.assertIn("dead_helper", stop_out["reason"])
+        self.assertIn("UnusedErr", stop_out["reason"])
+
+        # When stop_hook_active is True, Stop hook ALWAYS exits quietly (never loops)
+        buf3 = io.StringIO()
+        try:
+            sys.stdin = io.StringIO(json.dumps({
+                "session_id": "sess-h1", "cwd": str(self.proj), "stop_hook_active": True,
+            }))
+            with contextlib.redirect_stdout(buf3):
+                cell.cmd_harness(Namespace(action="check", paths=[], profile="local",
+                                           after_edit=False, on_stop=True), self.cfg)
+        finally:
+            sys.stdin = old_in
+        self.assertEqual(buf3.getvalue(), "")
+
+        # Clean code with a sleep at bottom + Stop event + test file passes with 0 findings
+        clean_pkg = self.proj / "clean_pkg"
+        clean_pkg.mkdir()
+        (clean_pkg / "__init__.py").write_text("")
+        clean_f = clean_pkg / "app.py"
+        clean_f.write_text(
+            "import threading, time\n"
+            "def run_once():\n"
+            "    stop = threading.Event()\n"
+            "    t = threading.Thread(target=lambda: stop.wait(1), daemon=True)\n"
+            "    t.start()\n"
+            "    stop.set()\n"
+            "    t.join(timeout=1)\n"
+            "def loop():\n"
+            "    while True:\n"
+            "        run_once()\n"
+            "        time.sleep(10)\n"
+        )
+        test_f = self.proj / "tests" / "test_clean_pkg.py"
+        test_f.parent.mkdir(parents=True, exist_ok=True)
+        test_f.write_text("from clean_pkg.app import loop, run_once\n")
+        res_clean = cell.harness_check_files([clean_f, test_f], project_root=self.proj)
+        self.assertEqual(res_clean, {"ast": [], "dead": [], "missing_tests": ""})
+
+        # CLI harness list and show work cleanly
+        buf_cli = io.StringIO()
+        with contextlib.redirect_stdout(buf_cli):
+            cell.cmd_harness(Namespace(action="list", paths=[], profile="local", after_edit=False, on_stop=False), self.cfg)
+            cell.cmd_harness(Namespace(action="show", paths=["local"], profile="local", after_edit=False, on_stop=False), self.cfg)
+        self.assertIn("default", buf_cli.getvalue())
+        self.assertIn("local", buf_cli.getvalue())
+        self.assertIn("Local-Model Working Discipline", buf_cli.getvalue())
+
+
 
