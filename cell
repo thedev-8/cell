@@ -68,7 +68,7 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.20.1"
+VERSION = "2.20.2"
 WHATS_NEW = "Local-model harness polish: while-True AST check understands deadline-gated backoff loops & sleep helpers (zero false positives on clean watch loops), and cell loop advances when a timed-out round already checked off its item"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
@@ -581,8 +581,9 @@ LOCAL_HARNESS_ADDENDUM = """\
 <!-- cell harness 'local': added only for this blueprint; max/agy stay untouched -->
 
 ## Local-Model Working Discipline (harness: local)
+- **Edit one file at a time (never bulk-read everything up front):** Read ONE target file, make your edit, then move to the next file. On files over ~300 lines (especially test files), use `Grep` to locate the exact lines and `Read` with `offset`/`limit` (`<=250` lines) instead of reading the whole file. Bulk-reading 4+ large files before your first edit fills context and causes a read→compact→re-read loop.
 - **Protect your context window:** Use `Read`, `Grep`, and `Glob` tools instead of `Bash` (`sed`, `cat`, `grep`, `head`) so raw stdout does not bloat context.
-- **Keep multi-step work in `.cell-task.md`:** Before editing 2+ files, create or update `.cell-task.md` with small `- [ ]` steps and check them off as you verify each one. If context passes ~55–60%, finish the current step, update `.cell-task.md`, and suggest `/clear` or `cell loop`.
+- **Keep multi-step work in `.cell-task.md`:** Before editing 2+ files, create or update `.cell-task.md` with small `- [ ]` steps and check them off as you verify each one. If context passes ~70%, finish the current step, update `.cell-task.md`, and suggest `/clear` or `cell loop`.
 - **Keep reasoning tight:** Think briefly, then make one small verified tool call at a time; never loop in private thinking trying to plan an entire multi-file rewrite in one turn.
 - **No dead code or unbuilt claims:** Every function, method, and class you add must be wired into a real caller or test. Never document a feature in README as working unless the live code path actually calls it.
 - **New code requires new tests:** Running only pre-existing tests does NOT verify new code. Every new module or package must ship with its own unit tests (covering boundary/date/time math, error/retry/429 paths, and shutdown/cleanup), run directly by name with a timeout (`timeout 60 pytest tests/test_<new>.py`, never piped to `| tail`) and passing fresh after your last edit.
@@ -595,23 +596,25 @@ DEFAULT_HARNESSES = {
         "addendum": "",
         "slim_persona": False,
         "before_bash": False,
+        "before_read": False,
         "after_edit": False,
         "on_stop": False,
         "env": {},
         "stall_guard": False,
     },
     "local": {
-        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — lean persona, tuned 70% auto-compact (~80k), fast compaction, thinking+text loop watchdog proxy, Bash nudges, AST edit checks, and 1-shot test + dead-code Stop gate",
+        "note": "precision harness for local / smaller-context models (Strata, Qwen, Ollama) — lean persona, tuned 80% auto-compact (~98k), fast compaction, thinking+text loop watchdog proxy, Bash+Read nudges, AST edit checks, and 1-shot test + dead-code Stop gate",
         "addendum": LOCAL_HARNESS_ADDENDUM,
         "slim_persona": True,
         "before_bash": True,
+        "before_read": True,
         "after_edit": True,
         "on_stop": True,
         "env": {
-            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "70",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80",
             "CLAUDE_CODE_EFFORT_LEVEL": "high",
             "MAX_THINKING_TOKENS": "4096",
-            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "8192",
         },
         "stall_guard": True,
         "thinking_budget_tokens": 2560,      # translate adaptive thinking -> server-enforced budget_tokens (by effort)
@@ -1555,6 +1558,11 @@ def planned_settings(plan, cfg, existing: dict, meta: dict):
         hooks.setdefault("PreToolUse", []).append({
             "matcher": "Bash",
             "hooks": [{"type": "command", "command": harness_hook_command("--before-bash", hname)}],
+        })
+    if hspec.get("before_read"):
+        hooks.setdefault("PreToolUse", []).append({
+            "matcher": "Read",
+            "hooks": [{"type": "command", "command": harness_hook_command("--before-read", hname)}],
         })
     if hspec.get("after_edit"):
         hooks.setdefault("PostToolUse", []).append({
@@ -6144,7 +6152,22 @@ def _harness_record_touch(sid: str, path: Path):
     if s not in files:
         files.append(s)
     with contextlib.suppress(OSError):
-        arm_write(sf, json.dumps({"files": files[-200:], "at": time.time()}).encode("utf-8"))
+        arm_write(sf, json.dumps({"files": files[-200:], "read_streak": 0, "at": time.time()}).encode("utf-8"))
+
+
+def _harness_bump_read_streak(sid: str) -> int:
+    if not sid:
+        return 0
+    sf = _harness_session_file(sid)
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+        files = data.get("files") if isinstance(data.get("files"), list) else []
+        streak = int(data.get("read_streak") or 0) + 1
+    except (OSError, ValueError, TypeError):
+        files, streak = [], 1
+    with contextlib.suppress(OSError):
+        arm_write(sf, json.dumps({"files": files[-200:], "read_streak": streak, "at": time.time()}).encode("utf-8"))
+    return streak
 
 
 def _harness_pop_touched(sid: str) -> list:
@@ -6424,6 +6447,47 @@ def harness_bash_nudges(command: str) -> list:
     return nudges
 
 
+def harness_read_nudges(tool_input: dict, project_root: Path = None, sid: str = "") -> list:
+    """Non-blocking PreToolUse nudges for local models on Read calls (empty list = 0 overhead).
+
+    Prevents the read->compact->re-read infinite loop on smaller context windows by:
+    1) nudging toward `offset`/`limit` or `Grep` when reading a >400-line file unbounded;
+    2) nudging to edit one file at a time after 4+ consecutive Read calls with no Edit/Write.
+    """
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    fp = str(ti.get("file_path") or ti.get("path") or "").strip()
+    nudges = []
+    if fp:
+        fpath = Path(fp)
+        if not fpath.is_absolute() and project_root is not None:
+            fpath = project_root / fpath
+        limit_val = ti.get("limit")
+        try:
+            bounded = limit_val is not None and 0 < int(limit_val) <= 350
+        except (ValueError, TypeError):
+            bounded = False
+        if not bounded and fpath.is_file():
+            try:
+                if fpath.stat().st_size <= 2 * 1024 * 1024:
+                    n_lines = fpath.read_bytes().count(b"\n") + 1
+                    if n_lines > 400:
+                        nudges.append(
+                            f"Large file ({fpath.name}: ~{n_lines} lines): pass `offset` and `limit` "
+                            f"(<=250 lines) or `Grep` for the exact symbol first so you don't fill context "
+                            f"and trigger compaction."
+                        )
+            except OSError:
+                pass
+    streak = _harness_bump_read_streak(sid)
+    if streak >= 4:
+        nudges.append(
+            f"You have made {streak} consecutive Read calls without editing yet. Edit one file you "
+            f"already inspected before reading more files — bulk-reading everything up front causes "
+            f"read->compact->re-read loops."
+        )
+    return nudges
+
+
 def harness_dead_symbols(pkg_dir: Path, project_root: Path = None) -> list:
     """Find functions, classes, or methods defined inside a Python package that are
     never referenced anywhere in that package or in the project's tests/."""
@@ -6564,6 +6628,8 @@ def cmd_harness(args, cfg):
                 flags.append("addendum")
             if hspec.get("before_bash"):
                 flags.append("Bash nudges")
+            if hspec.get("before_read"):
+                flags.append("Read nudges")
             if hspec.get("after_edit"):
                 flags.append("after-edit AST")
             if hspec.get("on_stop"):
@@ -6587,6 +6653,7 @@ def cmd_harness(args, cfg):
         print(f"note        {h.get('note') or '-'}")
         print(f"slim_persona {bool(h.get('slim_persona'))}")
         print(f"before_bash {bool(h.get('before_bash'))}")
+        print(f"before_read {bool(h.get('before_read'))}")
         print(f"after_edit  {bool(h.get('after_edit'))}")
         print(f"on_stop     {bool(h.get('on_stop'))}")
         if h.get("stall_guard"):
@@ -6607,8 +6674,9 @@ def cmd_harness(args, cfg):
         return 0
 
     if action == "check":
-        # Hook mode (--before-bash / --after-edit / --on-stop) vs manual folder/file check
-        if getattr(args, "before_bash", False) or args.after_edit or args.on_stop:
+        # Hook mode (--before-bash / --before-read / --after-edit / --on-stop) vs manual folder/file check
+        if (getattr(args, "before_bash", False) or getattr(args, "before_read", False)
+                or args.after_edit or args.on_stop):
             ev = {}
             if not sys.stdin.isatty():
                 try:
@@ -6622,6 +6690,13 @@ def cmd_harness(args, cfg):
             if getattr(args, "before_bash", False):
                 ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
                 nudges = harness_bash_nudges(str(ti.get("command") or ""))
+                if nudges:
+                    msg = "cell harness (local):\n" + "\n".join(f"- {n}" for n in nudges)
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}))
+                return 0
+            if getattr(args, "before_read", False):
+                ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+                nudges = harness_read_nudges(ti, project_root=proj_root, sid=sid)
                 if nudges:
                     msg = "cell harness (local):\n" + "\n".join(f"- {n}" for n in nudges)
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}))
@@ -17888,6 +17963,7 @@ def build_parser():
     sp.add_argument("paths", nargs="*", help="show: harness name; check: files or folders to scan")
     sp.add_argument("--profile", default="local", help="check: harness profile name")
     sp.add_argument("--before-bash", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--before-read", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--after-edit", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--on-stop", action="store_true", help=argparse.SUPPRESS)
 

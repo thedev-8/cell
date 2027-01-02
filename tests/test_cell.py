@@ -4201,7 +4201,8 @@ class HarnessTests(FakeHome):
         self.assertIn("thinking+text loop guard", buf_cli.getvalue())
         self.assertIn("lean persona", buf_cli.getvalue())
         self.assertIn("Bash nudges", buf_cli.getvalue())
-        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70", buf_cli.getvalue())
+        self.assertIn("Read nudges", buf_cli.getvalue())
+        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80", buf_cli.getvalue())
 
     def test_local_harness_env_defaults_and_isolation(self):
         # Frontier blueprint (default harness) gets zero local anti-stall env vars or proxy
@@ -4220,13 +4221,16 @@ class HarnessTests(FakeHome):
         plan_q = cell.build_plan(self.cfg, "qwen", self.proj)
         self.assertEqual(plan_q["harness"], "local")
         self.assertEqual(plan_q["stall_guard_upstream"], "http://127.0.0.1:18500")
-        self.assertEqual(plan_q["settings_env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "70")
+        self.assertEqual(plan_q["settings_env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "80")
         self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high")
         self.assertEqual(plan_q["settings_env"]["MAX_THINKING_TOKENS"], "4096")
-        self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
+        self.assertEqual(plan_q["settings_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
         cell.write_instance(plan_q, self.cfg, self.proj)
         s1 = json.loads((self.proj / ".claude-env-qwen" / "settings.json").read_text())
-        self.assertEqual(s1["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "70")
+        self.assertEqual(s1["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "80")
+        pre_matchers = [e.get("matcher") for e in s1.get("hooks", {}).get("PreToolUse", [])]
+        self.assertIn("Bash", pre_matchers)
+        self.assertIn("Read", pre_matchers)
 
         # Switching harness back to default removes managed anti-stall env keys cleanly
         self.cfg["blueprints"]["qwen"]["harness"] = "default"
@@ -4792,6 +4796,34 @@ class HarnessTests(FakeHome):
             "            paused_until = 0.0\n"
         )
         self.assertTrue(any("while True:" in x for x in cell.harness_ast_findings(bad)))
+
+    def test_harness_read_nudges_large_file_and_read_streak_reset(self):
+        small = self.proj / "small.py"
+        small.write_text("x = 1\n" * 50, encoding="utf-8")
+        big = self.proj / "big.py"
+        big.write_text("x = 1\n" * 500, encoding="utf-8")
+        sid = "test-read-streak-sid"
+        cell._harness_pop_touched(sid)  # clean slate
+
+        # Small file reads 1..3 produce zero nudges
+        for _ in range(3):
+            self.assertEqual(cell.harness_read_nudges({"file_path": str(small)}, self.proj, sid), [])
+        # 4th consecutive Read without editing nudges to edit one file at a time
+        n4 = cell.harness_read_nudges({"file_path": str(small)}, self.proj, sid)
+        self.assertTrue(any("4 consecutive Read calls" in x for x in n4), n4)
+
+        # An edit resets the read streak cleanly
+        cell._harness_record_touch(sid, small)
+        self.assertEqual(cell.harness_read_nudges({"file_path": str(small)}, self.proj, sid), [])
+
+        # Large file unbounded triggers offset/limit nudge; bounded read stays silent
+        nbig = cell.harness_read_nudges({"file_path": str(big)}, self.proj, sid)
+        self.assertTrue(any("Large file" in x and "offset" in x for x in nbig), nbig)
+        self.assertEqual(
+            cell.harness_read_nudges({"file_path": str(big), "offset": 1, "limit": 200}, self.proj, sid),
+            [],
+        )
+        cell._harness_pop_touched(sid)
 
 
 
