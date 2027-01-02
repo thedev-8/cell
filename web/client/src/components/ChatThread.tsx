@@ -185,7 +185,7 @@ export function ChatThread({
               value={topic.blueprint}
               onChange={(e) => onChangeBlueprint(e.target.value)}
               disabled={isRunning}
-              className="min-h-[34px] rounded border border-[#2F2B27] bg-[#24211E] px-2 font-mono text-[12.5px] text-[#EDE8DF] disabled:opacity-50"
+              className="min-h-[44px] sm:min-h-[34px] rounded border border-[#2F2B27] bg-[#24211E] px-2 font-mono text-[12.5px] text-[#EDE8DF] disabled:opacity-50"
             >
               {blueprints.map((bp) => (
                 <option key={bp.name} value={bp.name}>
@@ -202,7 +202,7 @@ export function ChatThread({
               value={topic.effort || 'high'}
               onChange={(e) => onChangeEffort(e.target.value)}
               disabled={isRunning}
-              className="min-h-[34px] rounded border border-[#2F2B27] bg-[#24211E] px-2 font-mono text-[12.5px] text-[#EDE8DF] disabled:opacity-50"
+              className="min-h-[44px] sm:min-h-[34px] rounded border border-[#2F2B27] bg-[#24211E] px-2 font-mono text-[12.5px] text-[#EDE8DF] disabled:opacity-50"
             >
               <option value="low">low</option>
               <option value="medium">medium</option>
@@ -223,7 +223,7 @@ export function ChatThread({
             type="button"
             onClick={() => setReadAloud(!readAloud)}
             className={cn(
-              'flex min-h-[34px] items-center gap-1.5 rounded border px-2.5 text-[12.5px] transition-colors',
+              'flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded border px-2.5 text-[12.5px] transition-colors sm:min-h-[34px] sm:min-w-0',
               readAloud
                 ? 'border-[#E8751A] bg-[#E8751A]/15 text-[#EDE8DF]'
                 : 'border-[#2F2B27] bg-[#24211E] text-[#A69D91] hover:text-[#EDE8DF]'
@@ -239,7 +239,7 @@ export function ChatThread({
             type="button"
             onClick={onNewSession}
             disabled={isRunning}
-            className="flex min-h-[34px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#24211E] px-2.5 text-[12.5px] text-[#A69D91] hover:border-[#A69D91] hover:text-[#EDE8DF] disabled:opacity-50"
+            className="flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#24211E] px-2.5 text-[12.5px] text-[#A69D91] hover:border-[#A69D91] hover:text-[#EDE8DF] disabled:opacity-50"
             title="Start a fresh agent conversation context"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -252,9 +252,9 @@ export function ChatThread({
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
         {messages.length === 0 && !live ? (
           <div className="mx-auto max-w-2xl rounded border border-[#2F2B27] bg-[#1B1917] p-5">
-            <h2 className="text-[16px] font-semibold text-[#EDE8DF]">
-              {topic.isMainBoss ? 'Main Command Agent ready' : `${topic.title} ready`}
-            </h2>
+            <h1 className="text-[17px] font-semibold text-[#EDE8DF]">
+              {topic.isMainBoss ? 'Main Command Agent' : topic.title}
+            </h1>
             <p className="mt-1 text-[14px] text-[#A69D91]">
               {topic.isMainBoss
                 ? 'Direct one chief agent across your projects, running services, and local models. Switch between agy, Claude (max), and local Qwen4 ($0) above at any time.'

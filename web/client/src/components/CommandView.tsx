@@ -100,7 +100,7 @@ export function CommandView({ topics, blueprints, openInbox, onOpenNewTopic }: C
                     effort: topic.effort || 'high',
                   })
                 }
-                className="flex min-h-[36px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-3 text-[13px] font-medium text-[#EDE8DF] hover:border-[#E8751A] disabled:opacity-50"
+                className="flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-3 text-[13px] font-medium text-[#EDE8DF] hover:border-[#E8751A] disabled:opacity-50"
               >
                 <Icon className="h-3.5 w-3.5 text-[#E8751A]" />
                 <span>{q.label}</span>
@@ -111,7 +111,7 @@ export function CommandView({ topics, blueprints, openInbox, onOpenNewTopic }: C
           <button
             type="button"
             onClick={() => setSection('inbox')}
-            className="flex min-h-[36px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-3 text-[13px] font-medium text-[#EDE8DF] hover:border-[#E5B54A]"
+            className="flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-3 text-[13px] font-medium text-[#EDE8DF] hover:border-[#E5B54A]"
           >
             <Inbox className="h-3.5 w-3.5 text-[#E5B54A]" />
             <span>Needs your OK</span>
@@ -123,7 +123,7 @@ export function CommandView({ topics, blueprints, openInbox, onOpenNewTopic }: C
           <button
             type="button"
             onClick={onOpenNewTopic}
-            className="flex min-h-[36px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-3 text-[13px] font-medium text-[#EDE8DF] hover:border-[#E8751A]"
+            className="flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-3 text-[13px] font-medium text-[#EDE8DF] hover:border-[#E8751A]"
           >
             <Plus className="h-3.5 w-3.5 text-[#E8751A]" />
             <span>New topic</span>
@@ -138,7 +138,7 @@ export function CommandView({ topics, blueprints, openInbox, onOpenNewTopic }: C
                 key={t.id}
                 type="button"
                 onClick={() => openTopic(t.id)}
-                className="flex shrink-0 items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-2.5 py-1 text-[12px] text-[#EDE8DF] hover:border-[#E8751A]"
+                className="flex min-h-[44px] sm:min-h-[30px] shrink-0 items-center gap-1.5 rounded border border-[#2F2B27] bg-[#1B1917] px-2.5 py-1 text-[12px] text-[#EDE8DF] hover:border-[#E8751A]"
               >
                 <span
                   className={

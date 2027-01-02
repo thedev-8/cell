@@ -13,7 +13,7 @@ export function DispatchDeck() {
   return (
     <footer
       aria-label="Live workstation dispatch deck"
-      className="flex h-9 shrink-0 items-center justify-between gap-4 overflow-x-auto border-t border-[#2F2B27] bg-[#1B1917] px-3 font-mono text-[11.5px] text-[#A69D91] tabular-nums"
+      className="flex h-11 sm:h-9 shrink-0 items-center justify-between gap-4 overflow-x-auto border-t border-[#2F2B27] bg-[#1B1917] px-3 font-mono text-[11.5px] text-[#A69D91] tabular-nums"
     >
       <div className="flex shrink-0 items-center gap-4">
         <span className="flex items-center gap-1.5">
@@ -31,7 +31,7 @@ export function DispatchDeck() {
           <button
             type="button"
             onClick={() => setSection('cell')}
-            className="flex items-center gap-2 rounded px-1.5 py-0.5 hover:bg-[#24211E] hover:text-[#EDE8DF]"
+            className="flex min-h-[44px] sm:min-h-0 items-center gap-2 rounded px-1.5 py-0.5 hover:bg-[#24211E] hover:text-[#EDE8DF]"
             title="Inspect local LLM metrics"
           >
             <span
@@ -65,7 +65,7 @@ export function DispatchDeck() {
         <button
           type="button"
           onClick={() => setSection('topics')}
-          className="flex items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-[#24211E] hover:text-[#EDE8DF]"
+          className="flex min-h-[44px] sm:min-h-0 items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-[#24211E] hover:text-[#EDE8DF]"
         >
           <Radio className={cn('h-3.5 w-3.5', (telemetry?.activeRuns ?? 0) > 0 ? 'text-[#E8751A]' : 'text-[#A69D91]')} />
           <span>agents {telemetry?.activeRuns ?? 0}</span>
@@ -74,7 +74,7 @@ export function DispatchDeck() {
         <button
           type="button"
           onClick={() => setSection('services')}
-          className="flex items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-[#24211E] hover:text-[#EDE8DF]"
+          className="flex min-h-[44px] sm:min-h-0 items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-[#24211E] hover:text-[#EDE8DF]"
         >
           <Server
             className={cn(

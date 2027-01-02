@@ -159,8 +159,13 @@ export function CellMetaView({ hasPin, onPinChanged }: CellMetaViewProps) {
                       {bp.runtime} {bp.model ? `· ${bp.model}` : ''}
                     </span>
                   </div>
-                  <span className="font-mono text-[11.5px] text-[#5EA87E]">
-                    {bp.isLocal ? 'local $0' : bp.installed ? 'ready' : 'missing'}
+                  <span
+                    className={cn(
+                      'font-mono text-[11.5px]',
+                      bp.isLocal || bp.installed ? 'text-[#5EA87E]' : 'text-[#A69D91]'
+                    )}
+                  >
+                    {bp.isLocal ? 'local $0' : bp.installed ? 'ready' : 'not installed'}
                   </span>
                 </div>
               ))}
@@ -224,7 +229,9 @@ export function CellMetaView({ hasPin, onPinChanged }: CellMetaViewProps) {
           <div className="rounded border border-[#2F2B27] bg-[#1B1917] p-4">
             <h2 className="mb-2 flex items-center gap-2 text-[15px] font-semibold text-[#EDE8DF]">
               <Monitor className="h-4 w-4 text-[#E8751A]" />
-              <span>Desktop Arm (`cell arm`)</span>
+              <span>
+                Desktop Arm (<code className="font-mono text-[13px] text-[#A69D91]">cell arm</code>)
+              </span>
             </h2>
             <p className="mb-3 text-[13px] text-[#A69D91]">
               Allow or block agents from seeing and interacting with the VM desktop and browser.
@@ -253,7 +260,8 @@ export function CellMetaView({ hasPin, onPinChanged }: CellMetaViewProps) {
               <span>Vault Keys ({meta?.vaultKeys.length ?? 0})</span>
             </h2>
             <p className="mb-2 text-[12px] text-[#A69D91]">
-              Secret values are never sent to the browser. Add or use keys in a terminal with `cell vault`.
+              Secret values are never sent to the browser. Add or use keys in a terminal with{' '}
+              <code className="font-mono text-[#EDE8DF]">cell vault</code>.
             </p>
             <div className="max-h-52 space-y-1.5 overflow-y-auto">
               {(meta?.vaultKeys ?? []).map((k) => (
