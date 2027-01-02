@@ -4742,11 +4742,29 @@ class HarnessTests(FakeHome):
         self.assertEqual(seen[0]["max_tokens"], 16384)
 
         # Compaction summary request gets thinking=disabled, effort=low, max_tokens<=6144
+        # and official Qwen4 non-thinking sampling (temperature=0.7, top_p=0.8)
         self.assertEqual(send("Your task is to create a detailed summary of the conversation so far."), 200)
         self.assertEqual(seen[1]["thinking"], {"type": "disabled"})
         self.assertEqual(seen[1]["output_config"]["effort"], "low")
         self.assertEqual(seen[1]["max_tokens"], 6144)
+        self.assertEqual(seen[1]["temperature"], 0.7)
+        self.assertEqual(seen[1]["top_p"], 0.8)
+        self.assertNotIn("temperature", seen[0])  # thinking mode keeps server's 1.0/0.95 default
         self.assertTrue(any(e.get("kind") == "fast_compact" for e in proxy.events), proxy.events)
+
+        # Direct non-thinking request gets 0.7/0.8 unless caller pinned a lower temp (e.g. 0.0)
+        nt_req = {"model": "qwen4", "max_tokens": 2048, "thinking": {"type": "disabled"},
+                  "messages": [{"role": "user", "content": "hi"}]}
+        self.assertTrue(cell._apply_non_thinking_sampling(nt_req))
+        self.assertEqual((nt_req["temperature"], nt_req["top_p"]), (0.7, 0.8))
+        det_req = {"model": "qwen4", "max_tokens": 2048, "thinking": {"type": "disabled"},
+                   "temperature": 0.0, "top_p": 0.5, "messages": []}
+        self.assertFalse(cell._apply_non_thinking_sampling(det_req))
+        self.assertEqual((det_req["temperature"], det_req["top_p"]), (0.0, 0.5))
+        retry2 = json.loads(cell._rewrite_retry_body(
+            {"model": "qwen4", "max_tokens": 4096, "thinking": {"type": "adaptive"},
+             "messages": [{"role": "user", "content": "x"}]}, 2))
+        self.assertEqual((retry2["temperature"], retry2["top_p"]), (0.7, 0.8))
 
         # Effort-mapped budget translation unit checks
         for eff, exp in (("low", 768), ("medium", 1536), ("high", 2560), ("xhigh", 4096)):

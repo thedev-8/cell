@@ -68,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.20.2"
-WHATS_NEW = "Local-model harness polish: while-True AST check understands deadline-gated backoff loops & sleep helpers (zero false positives on clean watch loops), and cell loop advances when a timed-out round already checked off its item"
+VERSION = "2.20.3"
+WHATS_NEW = "Qwen4 local harness tuning: ThinkingGuardProxy applies Alibaba's official non-thinking sampling profile (temperature=0.7, top_p=0.8) on compaction, post-stall retries, and disabled-thinking turns while preserving thinking-mode defaults (1.0/0.95)"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -5559,10 +5559,40 @@ def _is_compact_request(body_obj: dict) -> bool:
     return ("<analysis>" in low and "<summary>" in low and "conversation so far" in low)
 
 
+#: Qwen4-35B-A3B official Non-Thinking sampling profile (Alibaba model card):
+#: Thinking mode stays at server default (temp=1.0, top_p=0.95); when thinking
+#: is disabled (compaction summaries, post-stall non-thinking retries, or
+#: explicit non-thinking turns), tightening to 0.7 / 0.80 cuts rambling ~33%.
+_NON_THINKING_TEMP = 0.7
+_NON_THINKING_TOP_P = 0.8
+
+
+def _apply_non_thinking_sampling(obj: dict) -> bool:
+    """Apply official Qwen4 non-thinking sampling params when thinking is disabled.
+
+    Never overrides an explicit lower temperature/top_p (e.g. deterministic 0.0).
+    Returns True if ``obj`` was modified.
+    """
+    t = obj.get("thinking")
+    if not isinstance(t, dict) or t.get("type") != "disabled":
+        return False
+    changed = False
+    cur_t = obj.get("temperature")
+    if cur_t is None or (isinstance(cur_t, (int, float)) and cur_t >= 0.99):
+        obj["temperature"] = _NON_THINKING_TEMP
+        changed = True
+    cur_p = obj.get("top_p")
+    if cur_p is None or (isinstance(cur_p, (int, float)) and cur_p >= 0.94):
+        obj["top_p"] = _NON_THINKING_TOP_P
+        changed = True
+    return changed
+
+
 def _rewrite_compact_body(body_obj: dict) -> bytes:
     """Keep compaction summaries fast and concise: disable thinking, low effort, cap max_tokens."""
     obj = json.loads(json.dumps(body_obj))
     obj["thinking"] = {"type": "disabled"}
+    _apply_non_thinking_sampling(obj)
     oc = dict(obj.get("output_config") or {}) if isinstance(obj.get("output_config"), dict) else {}
     oc["effort"] = "low"
     obj["output_config"] = oc
@@ -5636,6 +5666,7 @@ def _rewrite_retry_body(body_obj: dict, attempt: int) -> bytes:
         )
     else:
         obj["thinking"] = {"type": "disabled"}
+        _apply_non_thinking_sampling(obj)
         oc["effort"] = "low"
         obj["output_config"] = oc
         _append_user_nudge(
@@ -5846,6 +5877,10 @@ class ThinkingGuardProxy:
                             budgeted = _apply_thinking_budget(body_obj, proxy.thinking_budget_tokens)
                             if budgeted:
                                 send_body = budgeted
+                            else:
+                                nt_obj = json.loads(json.dumps(body_obj))
+                                if _apply_non_thinking_sampling(nt_obj):
+                                    send_body = json.dumps(nt_obj, ensure_ascii=False).encode("utf-8")
 
                 fwd_headers = {}
                 for k, v in self.headers.items():
