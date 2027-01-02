@@ -68,8 +68,8 @@ import zlib
 from pathlib import Path
 
 APP = "cell"
-VERSION = "2.20.3"
-WHATS_NEW = "Qwen4 local harness tuning: ThinkingGuardProxy applies Alibaba's official non-thinking sampling profile (temperature=0.7, top_p=0.8) on compaction, post-stall retries, and disabled-thinking turns while preserving thinking-mode defaults (1.0/0.95)"
+VERSION = "2.21.0"
+WHATS_NEW = "Cell Command (`cell hub`): local-first web master desk to direct one main agent (agy/Claude/Qwen4) across all projects, topics, workstreams, inbox approvals, systemd user services, recurring schedules, and live local LLM telemetry"
 UPDATE_URL = "https://raw.githubusercontent.com/thedev-8/cell/main/cell"
 UPDATE_INTERVAL = 12 * 3600    # check GitHub in the background at most once per 12 hours
 
@@ -16603,6 +16603,175 @@ def ui_server(port: int, cwd: Path):
     return httpd, state
 
 
+def _hub_web_dir() -> Path:
+    """Locate the Cell Command `web/` directory beside this script or in CELL_HUB_DIR."""
+    override = os.environ.get("CELL_HUB_DIR", "").strip()
+    candidates = ([Path(override).expanduser()] if override else []) + [
+        Path(__file__).resolve().parent / "web",
+        Path.home() / "work" / "cell" / "web",
+    ]
+    for cand in candidates:
+        if (cand / "server" / "package.json").is_file() and (cand / "client" / "package.json").is_file():
+            return cand
+    raise CellError("Cell Command web app not found (expected a 'web/' directory next to cell or in CELL_HUB_DIR)")
+
+
+def _hub_runtime_file() -> Path:
+    return config_dir() / "hub-runtime.json"
+
+
+def _hub_read_runtime() -> dict | None:
+    p = _hub_runtime_file()
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+        if pid > 0:
+            os.kill(pid, 0)
+            return data
+    except (ValueError, OSError):
+        return None
+    return None
+
+
+def _hub_service_path() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / "cell-hub.service"
+
+
+def _hub_install_service(web_dir: Path, port: int, work_root: Path) -> int:
+    node = which("node")
+    if not node:
+        raise CellError("node not found in PATH; install Node.js 20+ to run Cell Command as a service")
+    entry = web_dir / "server" / "dist" / "server.js"
+    if not entry.is_file():
+        raise CellError(f"Cell Command is not built yet. Run: cd {_cd_arg(str(web_dir))} && npm run build")
+    svc = _hub_service_path()
+    svc.parent.mkdir(parents=True, exist_ok=True)
+    node_dir = str(Path(node).parent)
+    cell_bin = which("cell") or str(Path(__file__).resolve())
+    path_env = f"{node_dir}:{Path.home() / '.local' / 'bin'}:{Path.home() / 'bin'}:/usr/local/bin:/usr/bin:/bin"
+    unit = (
+        "[Unit]\n"
+        "Description=Cell Command - Local Web Master Desk (127.0.0.1 only)\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={web_dir / 'server'}\n"
+        f"ExecStart={node} {entry}\n"
+        "Restart=always\n"
+        "RestartSec=3\n"
+        "Environment=NODE_ENV=production\n"
+        "Environment=HOST=127.0.0.1\n"
+        f"Environment=PORT={port}\n"
+        f"Environment=WORK_ROOT={work_root}\n"
+        f"Environment=CELL_BIN={cell_bin}\n"
+        f"Environment=PATH={path_env}\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    svc.write_text(unit, encoding="utf-8")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "cell-hub.service"], check=True)
+    deadline = time.time() + 6.0
+    info = None
+    while time.time() < deadline:
+        info = _hub_read_runtime()
+        if info and info.get("url"):
+            break
+        time.sleep(0.25)
+    print(f"installed and started {svc}")
+    if info and info.get("url"):
+        print(f"  open: {info['url']}")
+        print("  (run 'cell hub --status' anytime to reprint the link)")
+    else:
+        print("  check status: systemctl --user status cell-hub.service")
+    return 0
+
+
+def _hub_uninstall_service() -> int:
+    svc = _hub_service_path()
+    subprocess.run(["systemctl", "--user", "disable", "--now", "cell-hub.service"], check=False)
+    if svc.exists():
+        svc.unlink()
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    print("removed cell-hub.service")
+    return 0
+
+
+def cmd_hub(args, cfg):
+    port = args.port
+    if not 1 <= port <= 65535:
+        raise CellError("--port takes 1 to 65535 (default 4420)")
+    if args.uninstall_service:
+        return _hub_uninstall_service()
+    if args.status:
+        info = _hub_read_runtime()
+        if info and info.get("url"):
+            print(f"Cell Command running (pid {info['pid']}, port {info['port']})\n  {info['url']}")
+            return 0
+        print("Cell Command is not running. Start it with: cell hub")
+        return 1
+    web_dir = _hub_web_dir()
+    work_root = Path(args.work_root).expanduser().resolve() if args.work_root else (
+        Path.home() / "work" if (Path.home() / "work").is_dir() else Path.cwd()
+    )
+    if args.install_service:
+        return _hub_install_service(web_dir, port, work_root)
+
+    # Reuse running instance if already up on the same port
+    existing = _hub_read_runtime()
+    if existing and existing.get("port") == port and existing.get("url"):
+        print(f"Cell Command already running (pid {existing['pid']})\n  {existing['url']}")
+        if not args.no_open:
+            open_target(existing["url"])
+        return 0
+
+    node = which("node")
+    if not node:
+        raise CellError("node not found in PATH; install Node.js 20+ to run Cell Command")
+    entry = web_dir / "server" / "dist" / "server.js"
+    if not entry.is_file():
+        print(f"building Cell Command in {_tilde(web_dir)} ...")
+        subprocess.run(["npm", "run", "build"], cwd=str(web_dir), check=True)
+    run_env = os.environ.copy()
+    run_env.update({
+        "NODE_ENV": "production",
+        "HOST": "127.0.0.1",
+        "PORT": str(port),
+        "WORK_ROOT": str(work_root),
+        "CELL_BIN": which("cell") or str(Path(__file__).resolve()),
+    })
+    proc = subprocess.Popen(
+        [node, str(entry)],
+        cwd=str(web_dir / "server"),
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+    )
+    opened = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if not opened and "http://127.0.0.1:" in line:
+                m = re.search(r"(http://127\.0\.0\.1:\d+/\?k=[A-Za-z0-9_-]+)", line)
+                if m and not args.no_open:
+                    open_target(m.group(1))
+                    opened = True
+        return proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        print("\nCell Command stopped")
+        return 0
+
+
 def cmd_ui(args, cfg):
     port = args.port
     if not 1 <= port <= 65535:
@@ -17982,13 +18151,23 @@ def build_parser():
     sp.add_argument("--days", type=int, default=7, metavar="N", help="how far back (default 7)")
     sp.add_argument("--json", action="store_true", help="print everything as JSON")
 
-    sp = sub.add_parser("ui", help="dashboard in your browser: blueprints, MCP servers, usage, sessions, arm, vault, rules "
-                                   "(this machine only)",
-                        description="Serves a dashboard on 127.0.0.1 and opens it in your browser. It is reachable from "
+    sp = sub.add_parser("ui", help="classic zero-dependency dashboard in your browser (this machine only)",
+                        description="Serves a lightweight dashboard on 127.0.0.1 and opens it in your browser. It is reachable from "
                                     "this machine only, and only through the link this command prints (the link holds "
                                     "a key). API keys are never sent to the page. Ctrl-C stops it.")
     sp.add_argument("--port", type=int, default=UI_PORT, metavar="N", help=f"port on 127.0.0.1 (default {UI_PORT})")
     sp.add_argument("--no-open", action="store_true", help="print the link, do not start a browser")
+
+    sp = sub.add_parser("hub", help="Cell Command web master desk: talk to one main agent across all projects, topics, services and schedules",
+                        description="Launches Cell Command on 127.0.0.1 only (protected by a secret startup link and HttpOnly cookie). "
+                                    "Control one main agent (agy/Claude/Qwen4), project topics, inbox approvals, systemd services, "
+                                    "schedules, and live local LLM telemetry from a single browser desk.")
+    sp.add_argument("--port", type=int, default=UI_PORT, metavar="N", help=f"port on 127.0.0.1 (default {UI_PORT})")
+    sp.add_argument("--work-root", help="workspace folder containing your projects (default ~/work)")
+    sp.add_argument("--no-open", action="store_true", help="print the link without opening a browser")
+    sp.add_argument("--status", action="store_true", help="print the link of the running Cell Command instance")
+    sp.add_argument("--install-service", action="store_true", help="install and start cell-hub.service (systemd --user)")
+    sp.add_argument("--uninstall-service", action="store_true", help="stop and remove cell-hub.service")
 
     sp = sub.add_parser("harness", help="per-blueprint model harnesses (default, local): list, show, check",
                         description="Tailor instructions and automated checks per blueprint so local/smaller models "
@@ -18055,7 +18234,7 @@ COMMANDS = {
     "learn": cmd_learn, "plugins": cmd_plugins, "vault": cmd_vault,
     "history": cmd_history, "undo": cmd_undo, "arm": cmd_arm, "howto": cmd_howto,
     "update": cmd_update, "hook-bridge": cmd_hook_bridge, "statusline": cmd_statusline,
-    "mcp": cmd_mcp, "usage": cmd_usage, "switch": cmd_switch, "ui": cmd_ui,
+    "mcp": cmd_mcp, "usage": cmd_usage, "switch": cmd_switch, "ui": cmd_ui, "hub": cmd_hub,
     "task": cmd_task, "loop": cmd_loop, "harness": cmd_harness,
 }
 

@@ -4843,6 +4843,38 @@ class HarnessTests(FakeHome):
         )
         cell._harness_pop_touched(sid)
 
+    def test_hub_runtime_status_and_web_dir_discovery(self):
+        # Not running -> status returns 1 cleanly
+        code, out = cell._captured(
+            cell.cmd_hub,
+            cell.argparse.Namespace(port=4420, work_root=None, no_open=True, status=True,
+                                    install_service=False, uninstall_service=False),
+            cell.load_config(),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("not running", out)
+
+        # Alive PID in hub-runtime.json -> status returns 0 and prints link
+        rt = cell._hub_runtime_file()
+        rt.parent.mkdir(parents=True, exist_ok=True)
+        rt.write_text(json.dumps({"pid": os.getpid(), "port": 4420, "url": "http://127.0.0.1:4420/?k=testkey"}),
+                      encoding="utf-8")
+        code2, out2 = cell._captured(
+            cell.cmd_hub,
+            cell.argparse.Namespace(port=4420, work_root=None, no_open=True, status=True,
+                                    install_service=False, uninstall_service=False),
+            cell.load_config(),
+        )
+        self.assertEqual(code2, 0)
+        self.assertIn("http://127.0.0.1:4420/?k=testkey", out2)
+        rt.unlink()
+
+        # _hub_web_dir locates the bundled web/ workspace next to cell
+        web_dir = cell._hub_web_dir()
+        self.assertTrue((web_dir / "server" / "package.json").is_file())
+        self.assertTrue((web_dir / "client" / "package.json").is_file())
+
+
 
 
 

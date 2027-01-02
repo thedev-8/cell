@@ -6,3 +6,11 @@ __pycache__/
 # secrets: never save any .env variant (backups too); examples are fine
 .env*
 !.env.example
+# web command center build artifacts
+web/node_modules/
+web/*/node_modules/
+web/*/dist/
+web/shots/
+web/*.db
+web/*.db-*
+
